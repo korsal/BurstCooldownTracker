@@ -102,6 +102,8 @@ local function InitDB()
     -- per-item settings, keyed by item/enchant:
     --   db.items[key] = { enabled, buffSpellID, cooldown, grouped }
     db.items = db.items or {}
+    -- custom user-added spells: db.spells[spellID] = { enabled, buffSpellID }
+    db.spells = db.spells or {}
 
     BCT.db = db
     BCT.pos = db   -- position fields (anchor/x/y) live on the per-character db
@@ -160,6 +162,12 @@ local function CreateIcon(index)
 
     btn.text = btn.overlay:CreateFontString(nil, "OVERLAY", "NumberFontNormalLarge")
     btn.text:SetPoint("CENTER")
+
+    -- small white stack counter in the bottom-right corner
+    btn.stackText = btn.overlay:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+    btn.stackText:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -2, 2)
+    btn.stackText:SetTextColor(1, 1, 1)
+    btn.stackText:SetDrawLayer("OVERLAY", 7)
 
     -- thin black border
     btn.border = btn:CreateTexture(nil, "BACKGROUND")
@@ -230,10 +238,12 @@ local function ApplyIconState(btn, e)
     SetState(btn, e.state or "ready")
 
     if e.remaining and e.remaining > 0 then
-        btn.text:SetText(FormatTime(e.remaining))
+        btn.text:SetText(FormatTime(e.remaining))          -- buff / cooldown timer (center)
     else
         btn.text:SetText("")
     end
+    -- stack count: small, white, bottom-right corner
+    btn.stackText:SetText((e.stacks and e.stacks > 0) and tostring(e.stacks) or "")
 
     if e.state == "cooldown" and e.cdStart and e.cdDuration then
         if btn.cdStart ~= e.cdStart then
@@ -271,6 +281,7 @@ local function LayoutIcons()
         btn.glow:SetPoint("TOPLEFT", -inset, inset)
         btn.glow:SetPoint("BOTTOMRIGHT", inset, -inset)
         btn.text:SetFont("Fonts\\FRIZQT__.TTF", math.floor(size * 0.55), "OUTLINE")
+        btn.stackText:SetFont("Fonts\\FRIZQT__.TTF", math.floor(size * 0.34), "OUTLINE")
 
         btn.tex:SetTexture(e.texture)
         btn._tex = e.texture
@@ -278,6 +289,7 @@ local function LayoutIcons()
         btn.cdStart = nil
         btn.state = nil          -- force SetState to re-apply on next render
         btn.text:SetText("")
+        btn.stackText:SetText("")
         btn:Show()
     end
 
@@ -433,6 +445,12 @@ local function SpellName(id)
     if C_Spell and C_Spell.GetSpellName then return C_Spell.GetSpellName(id) end
 end
 
+local function SpellIcon(id)
+    if not id then return nil end
+    if GetSpellTexture then local t = GetSpellTexture(id); if t then return t end end
+    if GetSpellInfo then return (select(3, GetSpellInfo(id))) end
+end
+
 -- Profession skillLine IDs (language-independent, unlike localized names).
 local SKILL_ENGINEERING, SKILL_TAILORING = 202, 197
 local function HasSkillLine(skillLineID)
@@ -510,11 +528,27 @@ local function DetectItems()
     addTrinket(SLOT_TRINKET2)
     addEnchant(SLOT_BACK,   "cloak",  SKILL_TAILORING,   "Tailoring embroidery", nil,   nil,        nil,     nil)       -- proc embroidery
     addEnchant(SLOT_GLOVES, "gloves", SKILL_ENGINEERING, "Engineering tinker",   96228, SLOT_GLOVES, "onuse", 2, true)  -- on-use tinker only
+
+    -- custom user-added spells (cooldown read from GetSpellCooldown)
+    for spellID, s in pairs(BCT.db.spells) do
+        list[#list + 1] = {
+            key = "spell:" .. spellID, source = "spell", spellID = spellID,
+            name = SpellName(spellID) or ("Spell " .. spellID),
+            icon = SpellIcon(spellID),
+            guessBuff = s.buffSpellID,
+            spellCd = spellID,
+        }
+    end
     return list
 end
 
 -- Fetch (or lazily create) the saved settings for a detected item.
 local function GetItemSettings(entry)
+    if entry.source == "spell" then
+        local s = BCT.db.spells[entry.spellID]
+        if not s then s = { enabled = true, buffSpellID = entry.guessBuff }; BCT.db.spells[entry.spellID] = s end
+        return s
+    end
     local s = BCT.db.items[entry.key]
     if not s then
         s = { enabled = true, buffSpellID = entry.guessBuff, cooldown = entry.defaultCooldown or 0 }
@@ -532,6 +566,7 @@ end
 -- ---------------------------------------------------------------------------
 local configPanel, configCards, configEmptyText, configSizeSlider = nil, {}, nil, nil
 local configAnchorRadios = nil
+local configScroll, configContent = nil, nil
 
 local function UpdateBuffIcon(card)
     local id = card.settings and card.settings.buffSpellID
@@ -556,8 +591,8 @@ local function CreateLabeledEdit(card, labelText, x, width)
 end
 
 local function CreateCard(index)
-    local card = CreateFrame("Frame", nil, configPanel, "BackdropTemplate")
-    card:SetSize(600, 90)
+    local card = CreateFrame("Frame", nil, configContent, "BackdropTemplate")
+    card:SetSize(560, 90)
     card:SetBackdrop({
         bgFile   = "Interface\\Buttons\\WHITE8X8",
         edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1,
@@ -596,35 +631,56 @@ local function CreateCard(index)
         UpdateBuffIcon(card)
     end)
 
-    -- hidden-CD field: only shown for proc items; on-use items read the API cooldown
-    card.cd = CreateLabeledEdit(card, "Hidden CD (s)", 166, 70)
+    -- hidden-CD field: only shown for proc items; on-use items read the API cooldown.
+    -- shares its slot with the Stacks field (mutually exclusive: proc vs spell)
+    card.cd = CreateLabeledEdit(card, "Hidden CD (s)", 180, 80)
     card.cd:SetScript("OnTextChanged", function(box)
         if card.settings then card.settings.cooldown = tonumber(box:GetText()) or 0 end
     end)
-    card.apiNote = card:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
-    card.apiNote:SetPoint("TOPLEFT", 166, -50)
-    card.apiNote:SetText("cooldown: from API")
-    card.apiNote:Hide()
-
-    -- buff icon (in the item's settings area)
-    card.buffIconLabel = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-    card.buffIconLabel:SetPoint("TOPLEFT", 330, -44)
-    card.buffIconLabel:SetText("Buff icon")
+    -- buff icon (in the item's settings area) — larger, vertically centered
     card.buffIcon = card:CreateTexture(nil, "ARTWORK")
-    card.buffIcon:SetSize(28, 28)
-    card.buffIcon:SetPoint("TOPLEFT", card.buffIconLabel, "BOTTOMLEFT", 4, -2)
+    card.buffIcon:SetSize(44, 44)
+    card.buffIcon:SetPoint("LEFT", card, "LEFT", 320, -16)   -- lower, aligned with the fields (clears the title)
     card.buffIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 
     -- "group with the primary" toggle (only shown for a secondary group member)
     card.group = CreateFrame("CheckButton", nil, card, "UICheckButtonTemplate")
     card.group:SetSize(24, 24)
-    card.group:SetPoint("TOPLEFT", 410, -42)
+    card.group:SetPoint("TOPLEFT", 400, -42)
     card.groupLabel = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
     card.groupLabel:SetPoint("LEFT", card.group, "RIGHT", 2, 0)
-    card.groupLabel:SetText("Group with Conquest")
+    card.groupLabel:SetText("Group with Badge")
     card.group:SetScript("OnClick", function(btn)
         if card.settings then card.settings.grouped = btn:GetChecked() and true or false end
     end)
+
+    -- optional stack-count aura (e.g. Tigereye Brew charges) — shown for spells only
+    card.stackLabel = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    card.stackLabel:SetPoint("TOPLEFT", 180, -44)
+    card.stackLabel:SetText("Stacks Buff ID")
+    card.stack = CreateFrame("EditBox", nil, card, "InputBoxTemplate")
+    card.stack:SetSize(80, 20)
+    card.stack:SetPoint("TOPLEFT", card.stackLabel, "BOTTOMLEFT", 4, -2)
+    card.stack:SetAutoFocus(false); card.stack:SetNumeric(true); card.stack:SetMaxLetters(9)
+    card.stack:SetScript("OnEscapePressed", card.stack.ClearFocus)
+    card.stack:SetScript("OnEnterPressed", card.stack.ClearFocus)
+    card.stack:SetScript("OnTextChanged", function(box)
+        if card.settings then card.settings.stackBuffID = tonumber(box:GetText()) end
+    end)
+
+    -- remove button (only for custom user-added spells)
+    card.remove = CreateFrame("Button", nil, card, "UIPanelButtonTemplate")
+    card.remove:SetSize(70, 20)
+    card.remove:SetPoint("BOTTOMRIGHT", -8, 8)
+    card.remove:SetText("Remove")
+    card.remove:SetScript("OnClick", function()
+        local e = card.entry
+        if e and e.source == "spell" then
+            BCT.db.spells[e.spellID] = nil
+            BCT:RefreshConfig()
+        end
+    end)
+    card.remove:Hide()
 
     return card
 end
@@ -641,7 +697,7 @@ function BCT:RefreshConfig()
         local card = configCards[i]
         if not card then card = CreateCard(i); configCards[i] = card end
         card:ClearAllPoints()
-        card:SetPoint("TOPLEFT", 16, -160 - (i - 1) * 100)
+        card:SetPoint("TOPLEFT", configContent, "TOPLEFT", 4, -4 - (i - 1) * 100)
         card:Show()
 
         local s = GetItemSettings(entry)
@@ -652,15 +708,21 @@ function BCT:RefreshConfig()
         card.track:SetChecked(s.enabled ~= false)
         card.buffID:SetText(s.buffSpellID and tostring(s.buffSpellID) or "")
 
-        if entry.apiCdSlot then
-            -- on-use item: cooldown comes from the API, no manual field
+        if entry.apiCdSlot or entry.spellCd then
+            -- on-use item / spell: cooldown comes from the API, no manual field
             card.cd:Hide(); card.cd.label:Hide()
-            card.apiNote:Show()
         else
             -- proc item: manual hidden ICD
-            card.apiNote:Hide()
             card.cd.label:Show(); card.cd:Show()
             card.cd:SetText((s.cooldown and s.cooldown > 0) and tostring(s.cooldown) or "")
+        end
+
+        -- stack-count field only for custom spells (items don't have stacks)
+        if entry.source == "spell" then
+            card.stackLabel:Show(); card.stack:Show()
+            card.stack:SetText(s.stackBuffID and tostring(s.stackBuffID) or "")
+        else
+            card.stackLabel:Hide(); card.stack:Hide()
         end
 
         -- grouping toggle only for a secondary group member (e.g. gloves + Conquest)
@@ -670,10 +732,19 @@ function BCT:RefreshConfig()
         else
             card.group:Hide(); card.groupLabel:Hide()
         end
+
+        -- remove button for custom spells only
+        if entry.source == "spell" then card.remove:Show() else card.remove:Hide() end
         UpdateBuffIcon(card)
     end
     for i = #items + 1, #configCards do configCards[i]:Hide() end
     if configEmptyText then configEmptyText:SetShown(#items == 0) end
+
+    -- size the scroll content so the list scrolls
+    if configContent and configScroll then
+        configContent:SetWidth(configScroll:GetWidth())
+        configContent:SetHeight(math.max(1, #items * 100 + 8))
+    end
 end
 
 local function BuildConfigPanel()
@@ -731,8 +802,56 @@ local function BuildConfigPanel()
         prev = lbl
     end
 
-    configEmptyText = configPanel:CreateFontString(nil, "ARTWORK", "GameFontDisableLarge")
-    configEmptyText:SetPoint("TOPLEFT", 16, -160)
+    -- add a custom spell: Spell ID + Buff ID -> tracked (cooldown read from API)
+    local addLabel = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    addLabel:SetPoint("TOPLEFT", 24, -166)
+    addLabel:SetText("Add spell:")
+
+    local sidL = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    sidL:SetPoint("TOPLEFT", 112, -156); sidL:SetText("Spell ID")
+    local sidBox = CreateFrame("EditBox", nil, configPanel, "InputBoxTemplate")
+    sidBox:SetSize(90, 20); sidBox:SetPoint("TOPLEFT", 116, -170)
+    sidBox:SetAutoFocus(false); sidBox:SetNumeric(true); sidBox:SetMaxLetters(9)
+    sidBox:SetScript("OnEscapePressed", sidBox.ClearFocus)
+
+    local bidL = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    bidL:SetPoint("TOPLEFT", 218, -156); bidL:SetText("Buff ID")
+    local bidBox = CreateFrame("EditBox", nil, configPanel, "InputBoxTemplate")
+    bidBox:SetSize(90, 20); bidBox:SetPoint("TOPLEFT", 222, -170)
+    bidBox:SetAutoFocus(false); bidBox:SetNumeric(true); bidBox:SetMaxLetters(9)
+    bidBox:SetScript("OnEscapePressed", bidBox.ClearFocus)
+
+    local addBtn = CreateFrame("Button", nil, configPanel, "UIPanelButtonTemplate")
+    addBtn:SetSize(60, 22); addBtn:SetPoint("TOPLEFT", 322, -169)
+    addBtn:SetText("Add")
+    local function doAddSpell()
+        local sid = tonumber(sidBox:GetText())
+        if not sid then return end
+        local s = BCT.db.spells[sid] or { enabled = true }
+        s.buffSpellID = tonumber(bidBox:GetText())
+        BCT.db.spells[sid] = s
+        sidBox:SetText(""); bidBox:SetText("")
+        sidBox:ClearFocus(); bidBox:ClearFocus()
+        BCT:RefreshConfig()
+    end
+    addBtn:SetScript("OnClick", doAddSpell)
+    sidBox:SetScript("OnEnterPressed", doAddSpell)
+    bidBox:SetScript("OnEnterPressed", doAddSpell)
+
+    -- scrollable list of item/spell cards
+    configScroll = CreateFrame("ScrollFrame", "BurstCooldownTrackerScroll", configPanel, "UIPanelScrollFrameTemplate")
+    configScroll:SetPoint("TOPLEFT", 16, -206)
+    configScroll:SetPoint("BOTTOMRIGHT", -30, 16)
+    configContent = CreateFrame("Frame", nil, configScroll)
+    configContent:SetSize(1, 1)
+    configScroll:SetScrollChild(configContent)
+    configScroll:SetScript("OnMouseWheel", function(self, delta)
+        local sb = self.ScrollBar or _G[self:GetName() .. "ScrollBar"]
+        if sb then sb:SetValue(sb:GetValue() - delta * 40) end
+    end)
+
+    configEmptyText = configContent:CreateFontString(nil, "ARTWORK", "GameFontDisableLarge")
+    configEmptyText:SetPoint("TOPLEFT", 8, -8)
     configEmptyText:SetText("No burst items detected (no trinkets, cloak or glove enchant).")
     configEmptyText:Hide()
 
@@ -768,15 +887,19 @@ end
 -- ---------------------------------------------------------------------------
 local tracked = {}       -- parallel to BCT.data: per-icon tracking state
 local trackBuffs = {}    -- spellID -> expiration (rebuilt each tick)
+local trackStacks = {}   -- spellID -> stack count
 
 local function ScanTrackedBuffs()
-    wipe(trackBuffs)
+    wipe(trackBuffs); wipe(trackStacks)
     if not UnitBuff then return end
     local i = 1
     while true do
-        local name, _, _, _, _, expiration, _, _, _, spellID = UnitBuff("player", i)
+        local name, _, count, _, _, expiration, _, _, _, spellID = UnitBuff("player", i)
         if not name then break end
-        if spellID then trackBuffs[spellID] = expiration or 0 end
+        if spellID then
+            trackBuffs[spellID] = expiration or 0
+            trackStacks[spellID] = count or 0
+        end
         i = i + 1
     end
 end
@@ -791,11 +914,14 @@ function BCT:RebuildTracking()
 
     for _, entry in ipairs(DetectItems()) do
         local s = GetItemSettings(entry)
-        if s.enabled ~= false and s.buffSpellID then
+        local trackable = s.buffSpellID or entry.source == "spell"   -- spells track by their own cooldown even without a buff
+        if s.enabled ~= false and trackable then
             local m = {
                 icon        = entry.icon,
                 buffSpellID = s.buffSpellID,
+                stackBuffID = s.stackBuffID,     -- aura whose stack count to show when idle
                 apiCdSlot   = entry.apiCdSlot,   -- read real cooldown from this slot, or nil
+                spellCd     = entry.spellCd,     -- read real cooldown from GetSpellCooldown, or nil
                 icd         = s.cooldown or 0,   -- manual hidden ICD (proc items only)
                 prio        = entry.prio or 1,
             }
@@ -853,6 +979,13 @@ local function TrackedCooldown(t, now)
         end
         return nil
     end
+    if t.spellCd and GetSpellCooldown then
+        local start, duration = GetSpellCooldown(t.spellCd)
+        if start and start > 0 and duration and duration > 1.5 then
+            return start, duration
+        end
+        return nil
+    end
     if t.icd and t.icd > 0 and t.cdEnd and now < t.cdEnd then
         return t.cdEnd - t.icd, t.icd
     end
@@ -864,6 +997,13 @@ local function UpdateMember(m, now)
     local exp = trackBuffs[m.buffSpellID]
     local buffRemain = exp and (exp - now) or 0
     local buffUp = buffRemain > 0.05
+
+    -- stack count of an optional secondary aura (e.g. Tigereye Brew charges)
+    m.stacks = nil
+    if m.stackBuffID then
+        local c = trackStacks[m.stackBuffID]
+        if c and c > 0 then m.stacks = c end
+    end
 
     -- proc items only: start the manual ICD on the buff's rising edge
     if not m.apiCdSlot and buffUp and not m.buffWasUp and m.icd > 0 then
@@ -917,6 +1057,7 @@ local function TrackingUpdate(_, elapsed)
             d.remaining  = chosen.remaining
             d.cdStart    = chosen.cdStart
             d.cdDuration = chosen.cdDuration
+            d.stacks     = chosen.stacks
         end
     end
     BCT:Render()

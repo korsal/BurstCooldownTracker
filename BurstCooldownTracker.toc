@@ -1,0 +1,8 @@
+## Interface: 50504
+## Title: Burst Cooldown Tracker
+## Notes: Tracks burst (major offensive) cooldowns.
+## Author: Igor
+## Version: 0.1.0
+## SavedVariables: BurstCooldownTrackerDB
+
+BurstCooldownTracker.lua

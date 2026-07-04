@@ -1,0 +1,982 @@
+local ADDON_NAME = ...
+
+-- ===========================================================================
+-- BurstCooldownTracker — VISUAL LAYER ONLY
+-- ---------------------------------------------------------------------------
+-- All domain logic (spell tables, spec/known filtering, trinket detection,
+-- buff scanning, cooldown reading) has been removed on purpose. What remains is
+-- a reusable icon-row widget with three visual states, ready to be driven by
+-- real logic in a future iteration.
+--
+-- How future logic plugs in:
+--   BCT:SetData({
+--       { texture = <fileID/path>, state = "ready"|"active"|"cooldown",
+--         remaining = <sec>, cdStart = <GetTime>, cdDuration = <sec> },
+--       ...
+--   })
+--   BCT:Render()   -- re-apply per-icon visuals from BCT.data (cheap, no relayout)
+--
+-- States:
+--   "ready"    — bright icon, no timer, no glow
+--   "active"   — bright icon + animated glow + timer (a buff is up)
+--   "cooldown" — desaturated icon + cooldown swipe + timer
+-- ===========================================================================
+
+local BCT = {}
+_G.BurstCooldownTracker = BCT
+BCT.data = {}     -- current entries being displayed (see SetData)
+
+-- ===========================================================================
+-- KNOWN ITEMS DATABASE
+-- ---------------------------------------------------------------------------
+-- Auto-fill values for recognised burst sources. Anything NOT listed here still
+-- works — the player just types the Buff Spell ID (and Hidden CD for procs) in
+-- /bct config, and it's remembered per character.
+--
+-- Trinkets — matched by a substring of the item NAME. PvP trinkets are named
+-- "<season> Gladiator's Badge/Insignia of <type>"; the buff spellID is the same
+-- across ALL seasons for a given type, so we match on the "Badge of <type>" /
+-- "Insignia of <type>" part and ignore the season prefix. Fields:
+--   pat      = substring to match in the item name
+--   buff     = spellID of the buff the item grants (shown while active)
+--   apiCd    = true if it has a real on-use cooldown (read from the trinket slot);
+--              omit for proc trinkets (they use the manual hidden ICD instead)
+--   cooldown = hidden internal cooldown in seconds (proc items only)
+--   group    = items sharing a group share ONE bar slot
+--   prio     = within a group, lower = primary (shown by default / when all on CD)
+--
+-- Enchants (embroideries / tinkers) — matched by a substring of a tooltip line.
+--   Fields: pat (match text), name (display), buff, cooldown.
+-- ===========================================================================
+local KNOWN_ITEMS = {
+    -- on-use "Badge of <type>" (groups with Synapse); buff same across seasons
+    { pat = "Badge of Conquest",     buff = 126690, group = "onuse", prio = 1, apiCd = true },
+ -- { pat = "Badge of Dominance",    buff = nil,    group = "onuse", prio = 1, apiCd = true },
+ -- { pat = "Badge of Victory",      buff = nil,    group = "onuse", prio = 1, apiCd = true },
+    -- proc "Insignia of <type>" (own slot, hidden ICD)
+    { pat = "Insignia of Conquest",  buff = 126707, cooldown = 55 },
+ -- { pat = "Insignia of Dominance", buff = nil,    cooldown = 55 },
+ -- { pat = "Insignia of Victory",   buff = nil,    cooldown = 55 },
+}
+
+local KNOWN_ENCHANTS = {
+    { pat = "Swordguard Embroidery", name = "Swordguard Embroidery", buff = 125489, cooldown = 55 },
+    { pat = "Darkglow Embroidery",   name = "Darkglow Embroidery",   cooldown = 55 },
+    { pat = "Lightweave Embroidery", name = "Lightweave Embroidery", cooldown = 55 },
+    { pat = "Synapse Springs",       name = "Synapse Springs" },   -- on-use tinker (API cd)
+    { pat = "Phase Fingers",         name = "Phase Fingers" },     -- on-use tinker (API cd)
+}
+
+-- Trinkets to NEVER track (not burst — CC-break / defensive PvP trinkets).
+-- Matched by a substring of the item name.
+local IGNORED_ITEMS = {
+    "Gladiator's Emblem",
+    "Gladiator's Medallion",
+}
+
+-- ---------------------------------------------------------------------------
+-- SavedVariables defaults (visual/layout only)
+-- ---------------------------------------------------------------------------
+-- Everything is stored PER CHARACTER: a different toon can have different
+-- trinkets equipped, a different Synapse Springs stat variant, and its own bar
+-- size / position. anchor: LEFT = grow right, CENTER = both ways, RIGHT = left.
+local DEFAULTS = {
+    iconSize = 40,
+    spacing  = 4,
+    locked   = false,
+    shown    = true,
+    anchor   = "LEFT",
+    x = 0, y = 150,
+}
+
+local function InitDB()
+    BurstCooldownTrackerDB = BurstCooldownTrackerDB or {}
+    local root = BurstCooldownTrackerDB
+    root.chars = root.chars or {}
+    local key = (UnitName("player") or "?") .. "-" .. (GetRealmName() or "?")
+    local db = root.chars[key]
+    if not db then db = {}; root.chars[key] = db end
+    for k, v in pairs(DEFAULTS) do
+        if db[k] == nil then db[k] = v end
+    end
+    -- per-item settings, keyed by item/enchant:
+    --   db.items[key] = { enabled, buffSpellID, cooldown, grouped }
+    db.items = db.items or {}
+
+    BCT.db = db
+    BCT.pos = db   -- position fields (anchor/x/y) live on the per-character db
+end
+
+-- ---------------------------------------------------------------------------
+-- Anchor frame + a pool of icon buttons
+-- ---------------------------------------------------------------------------
+local anchor
+local icons = {}
+
+local function CreateAnchor()
+    anchor = CreateFrame("Frame", "BurstCooldownTrackerAnchor", UIParent)
+    anchor:SetSize(DEFAULTS.iconSize, DEFAULTS.iconSize)
+    anchor:SetMovable(true)
+    anchor:EnableMouse(true)
+    anchor:RegisterForDrag("LeftButton")
+    anchor:SetScript("OnDragStart", function(self)
+        if not BCT.db.locked then self:StartMoving() end
+    end)
+    anchor:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        -- store the anchor-point position relative to screen center, then re-anchor
+        -- so the bar keeps growing in the configured direction
+        local cx, cy = UIParent:GetCenter()
+        local p = BCT.pos.anchor or "LEFT"
+        local px
+        if p == "RIGHT" then px = self:GetRight()
+        elseif p == "CENTER" then px = (self:GetLeft() + self:GetRight()) / 2
+        else px = self:GetLeft() end
+        BCT.pos.x = px - cx
+        BCT.pos.y = (self:GetTop() + self:GetBottom()) / 2 - cy
+        BCT:ApplyPosition()
+    end)
+end
+
+local function CreateIcon(index)
+    local size = BCT.db.iconSize
+    local btn = CreateFrame("Frame", "BurstCooldownTrackerIcon" .. index, anchor)
+    btn:SetSize(size, size)
+
+    btn.tex = btn:CreateTexture(nil, "ARTWORK")
+    btn.tex:SetAllPoints()
+    btn.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)   -- trim default icon border
+
+    btn.cd = CreateFrame("Cooldown", nil, btn, "CooldownFrameTemplate")
+    btn.cd:SetAllPoints()
+    btn.cd:SetHideCountdownNumbers(true)          -- hide Blizzard's own numbers
+    btn.cd.noCooldownCount = true                 -- opt out of OmniCC (we draw our own text)
+
+    -- overlay frame above the cooldown swipe, so the timer text stays on top of
+    -- the darkened shrinking region instead of being covered by it
+    btn.overlay = CreateFrame("Frame", nil, btn)
+    btn.overlay:SetAllPoints()
+    btn.overlay:SetFrameLevel(btn.cd:GetFrameLevel() + 5)
+
+    btn.text = btn.overlay:CreateFontString(nil, "OVERLAY", "NumberFontNormalLarge")
+    btn.text:SetPoint("CENTER")
+
+    -- thin black border
+    btn.border = btn:CreateTexture(nil, "BACKGROUND")
+    btn.border:SetPoint("TOPLEFT", -1, 1)
+    btn.border:SetPoint("BOTTOMRIGHT", 1, -1)
+    btn.border:SetColorTexture(0, 0, 0, 1)
+
+    -- animated glow shown in the "active" state
+    btn.glow = btn:CreateTexture(nil, "OVERLAY", nil, 1)
+    btn.glow:SetTexture("Interface\\SpellActivationOverlay\\IconAlert")
+    btn.glow:SetTexCoord(0.00781250, 0.50781250, 0.27734375, 0.52734375)
+    btn.glow:SetBlendMode("ADD")
+    btn.glow:SetVertexColor(1, 0.9, 0.3)
+    btn.glow:Hide()
+
+    local ag = btn.glow:CreateAnimationGroup()
+    ag:SetLooping("REPEAT")
+    local a1 = ag:CreateAnimation("Alpha")
+    a1:SetFromAlpha(1); a1:SetToAlpha(0.3); a1:SetDuration(0.5); a1:SetOrder(1)
+    local a2 = ag:CreateAnimation("Alpha")
+    a2:SetFromAlpha(0.3); a2:SetToAlpha(1); a2:SetDuration(0.5); a2:SetOrder(2)
+    btn.glowAnim = ag
+
+    btn.text:SetDrawLayer("OVERLAY", 7)           -- keep number above the glow
+    return btn
+end
+
+-- ---------------------------------------------------------------------------
+-- Visual state machine
+-- ---------------------------------------------------------------------------
+local function FormatTime(remaining)
+    if remaining >= 60 then
+        return string.format("%dm", math.ceil(remaining / 60))
+    end
+    return string.format("%d", math.ceil(remaining))
+end
+
+-- Transition an icon between the three visual states (only on change).
+local function SetState(btn, state)
+    if btn.state == state then return end
+    btn.state = state
+    if state == "active" then
+        btn.glow:Show()
+        btn.glowAnim:Play()
+        btn.tex:SetDesaturated(false)
+        btn.tex:SetVertexColor(1, 1, 1)
+        btn.text:SetTextColor(0.3, 1, 0.3)
+    else
+        btn.glowAnim:Stop()
+        btn.glow:Hide()
+        if state == "cooldown" then
+            btn.tex:SetDesaturated(true)
+            btn.tex:SetVertexColor(0.6, 0.6, 0.6)
+            btn.text:SetTextColor(1, 0.85, 0.4)
+        else -- ready
+            btn.tex:SetDesaturated(false)
+            btn.tex:SetVertexColor(1, 1, 1)
+        end
+    end
+end
+
+-- Apply one entry's visuals to its icon button.
+local function ApplyIconState(btn, e)
+    if e.texture and e.texture ~= btn._tex then   -- displayed item can change (merged slots)
+        btn.tex:SetTexture(e.texture)
+        btn._tex = e.texture
+    end
+    SetState(btn, e.state or "ready")
+
+    if e.remaining and e.remaining > 0 then
+        btn.text:SetText(FormatTime(e.remaining))
+    else
+        btn.text:SetText("")
+    end
+
+    if e.state == "cooldown" and e.cdStart and e.cdDuration then
+        if btn.cdStart ~= e.cdStart then
+            btn.cd:SetCooldown(e.cdStart, e.cdDuration)
+            btn.cdStart = e.cdStart
+        end
+    elseif btn.cdStart then
+        btn.cd:Clear()
+        btn.cdStart = nil
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Layout + render
+-- ---------------------------------------------------------------------------
+local function LayoutIcons()
+    local size, spacing = BCT.db.iconSize, BCT.db.spacing
+    local n = #BCT.data
+    anchor:SetSize(math.max(1, n * size + math.max(0, n - 1) * spacing), size)
+
+    for i = 1, n do
+        local e = BCT.data[i]
+        local btn = icons[i]
+        if not btn then
+            btn = CreateIcon(i)
+            icons[i] = btn
+        end
+        btn:SetSize(size, size)
+        btn:ClearAllPoints()
+        btn:SetPoint("LEFT", anchor, "LEFT", (i - 1) * (size + spacing), 0)
+
+        -- scale glow overhang + timer font to the icon size
+        local inset = math.floor(size * 0.45)
+        btn.glow:ClearAllPoints()
+        btn.glow:SetPoint("TOPLEFT", -inset, inset)
+        btn.glow:SetPoint("BOTTOMRIGHT", inset, -inset)
+        btn.text:SetFont("Fonts\\FRIZQT__.TTF", math.floor(size * 0.55), "OUTLINE")
+
+        btn.tex:SetTexture(e.texture)
+        btn._tex = e.texture
+        btn.cd:Clear()
+        btn.cdStart = nil
+        btn.state = nil          -- force SetState to re-apply on next render
+        btn.text:SetText("")
+        btn:Show()
+    end
+
+    for i = n + 1, #icons do     -- hide leftovers from a previous, longer set
+        icons[i].glowAnim:Stop()
+        icons[i].glow:Hide()
+        icons[i]:Hide()
+    end
+end
+
+-- Re-apply per-icon visuals from BCT.data (cheap; no relayout).
+function BCT:Render()
+    for i = 1, #self.data do
+        if icons[i] then ApplyIconState(icons[i], self.data[i]) end
+    end
+end
+
+-- Replace the whole displayed set and render it.
+--   entries: array of { texture, state, remaining, cdStart, cdDuration }
+function BCT:SetData(entries)
+    self.data = entries or {}
+    LayoutIcons()
+    self:Render()
+end
+
+function BCT:SetIconSize(n)
+    self.db.iconSize = math.max(16, math.min(128, math.floor(n)))
+    LayoutIcons()
+    self:Render()
+end
+
+function BCT:ApplyVisibility()
+    if self.db.shown then anchor:Show() else anchor:Hide() end
+end
+
+function BCT:ApplyPosition()
+    anchor:ClearAllPoints()
+    -- the row grows away from its anchor edge: LEFT->right, RIGHT->left, CENTER->both
+    local p = self.pos.anchor or "LEFT"
+    anchor:SetPoint(p, UIParent, "CENTER", self.pos.x, self.pos.y)
+end
+
+-- ---------------------------------------------------------------------------
+-- Slash commands
+-- ---------------------------------------------------------------------------
+local function Print(msg)
+    print("|cff00ff00BurstCooldownTracker|r: " .. msg)
+end
+
+-- ---------------------------------------------------------------------------
+-- Iteration 1: read equipped trinkets + cloak (tailoring) and glove
+-- (engineering) enchants, and print them to chat.
+-- ---------------------------------------------------------------------------
+local SLOT_GLOVES, SLOT_BACK, SLOT_TRINKET1, SLOT_TRINKET2 = 10, 15, 13, 14
+
+-- hidden tooltip used to read enchant text off equipped items
+local scanTip
+local function GetScanTip()
+    if not scanTip then
+        scanTip = CreateFrame("GameTooltip", "BCTScanTooltip", nil, "GameTooltipTemplate")
+        scanTip:SetOwner(WorldFrame, "ANCHOR_NONE")
+    end
+    return scanTip
+end
+
+-- enchantID currently on an equipped item (nil if none), parsed from its link:
+--   |...|Hitem:itemID:ENCHANTID:...|h[name]|h|r
+local function GetSlotEnchantID(slot)
+    local link = GetInventoryItemLink("player", slot)
+    if not link then return nil end
+    local id = tonumber(link:match("item:%d+:(%d+)"))
+    if id and id > 0 then return id end
+    return nil
+end
+
+-- best-effort readable enchant name: the first green (enchant-coloured) line of
+-- the item's tooltip
+local function GetSlotEnchantText(slot)
+    local tip = GetScanTip()
+    tip:ClearLines()
+    if not tip:SetInventoryItem("player", slot) then return nil end
+    for i = 2, tip:NumLines() do
+        local fs = _G["BCTScanTooltipTextLeft" .. i]
+        local text = fs and fs:GetText()
+        if text and text ~= "" then
+            local r, g, b = fs:GetTextColor()
+            if g and g > 0.7 and r < 0.5 and b < 0.5 then
+                return text
+            end
+        end
+    end
+    return nil
+end
+
+local function ReportEnchant(label, slot)
+    local id = GetSlotEnchantID(slot)
+    if id then
+        Print(string.format("%s: %s |cff888888(enchantID %d)|r",
+            label, GetSlotEnchantText(slot) or "enchanted", id))
+    else
+        Print(label .. ": |cff888888no enchant|r")
+    end
+end
+
+function BCT:ReportEquipment()
+    Print("=== equipment (iteration 1) ===")
+    Print("Trinket 1: " .. (GetInventoryItemLink("player", SLOT_TRINKET1) or "|cff888888none|r"))
+    Print("Trinket 2: " .. (GetInventoryItemLink("player", SLOT_TRINKET2) or "|cff888888none|r"))
+    ReportEnchant("Cloak (tailoring)", SLOT_BACK)
+    ReportEnchant("Gloves (engineering)", SLOT_GLOVES)
+end
+
+-- ---------------------------------------------------------------------------
+-- Iteration 2: detect the player's burst items and expose a settings panel to
+-- toggle tracking and correct each item's buff spellID / duration / cooldown.
+-- ---------------------------------------------------------------------------
+
+local function KnownItem(name)
+    if not name then return nil end
+    for _, k in ipairs(KNOWN_ITEMS) do
+        if name:find(k.pat, 1, true) then return k end
+    end
+end
+
+local function IsIgnoredItem(name)
+    if not name then return false end
+    for _, pat in ipairs(IGNORED_ITEMS) do
+        if name:find(pat, 1, true) then return true end
+    end
+    return false
+end
+
+-- Scan an item's tooltip for a known enchant name -> displayName, buffSpellID.
+local function MatchKnownEnchant(slot)
+    local tip = GetScanTip()
+    tip:ClearLines()
+    if not tip:SetInventoryItem("player", slot) then return nil end
+    for i = 2, tip:NumLines() do
+        local fs = _G["BCTScanTooltipTextLeft" .. i]
+        local text = fs and fs:GetText()
+        if text then
+            for _, k in ipairs(KNOWN_ENCHANTS) do
+                if text:find(k.pat, 1, true) then return k.name, k.buff, k.cooldown end
+            end
+        end
+    end
+    return nil
+end
+
+local function SpellName(id)
+    if not id then return nil end
+    if GetSpellInfo then return (GetSpellInfo(id)) end
+    if C_Spell and C_Spell.GetSpellName then return C_Spell.GetSpellName(id) end
+end
+
+-- Profession skillLine IDs (language-independent, unlike localized names).
+local SKILL_ENGINEERING, SKILL_TAILORING = 202, 197
+local function HasSkillLine(skillLineID)
+    local p1, p2 = GetProfessions()
+    local function is(idx)
+        if not idx then return false end
+        local _, _, _, _, _, _, skillLine = GetProfessionInfo(idx)
+        return skillLine == skillLineID
+    end
+    return is(p1) or is(p2)
+end
+
+-- Detect the burst items currently equipped. Returns a fresh descriptor list.
+local function DetectItems()
+    local list = {}
+
+    local function addTrinket(slot)
+        local itemID = GetInventoryItemID and GetInventoryItemID("player", slot)
+        if not itemID then return end
+        local name, _, _, _, _, _, _, _, _, icon = GetItemInfo(itemID)
+        if IsIgnoredItem(name) then return end   -- CC-break / defensive PvP trinket, not burst
+        local ki = KnownItem(name)
+        local guessBuff = ki and ki.buff
+        local hasUse = false
+        if GetItemSpell then
+            local useName, sid = GetItemSpell(itemID)   -- on-use effect (nil for a pure proc trinket)
+            hasUse = useName ~= nil
+            if not guessBuff then guessBuff = sid end
+        end
+        list[#list + 1] = {
+            key = "item:" .. itemID, source = "trinket", slot = slot, itemID = itemID,
+            name = name or ("Item " .. itemID),
+            icon = icon or GetInventoryItemTexture("player", slot),
+            guessBuff = guessBuff,
+            apiCdSlot = (hasUse or (ki and ki.apiCd)) and slot or nil,   -- on-use trinket -> real API cooldown
+            group = ki and ki.group, prio = ki and ki.prio,
+            defaultCooldown = ki and ki.cooldown,   -- proc trinket hidden ICD default
+        }
+    end
+
+    -- Profession-locked proc enchant (tailoring embroidery / engineering tinker).
+    -- Only tracked when the player has that profession AND the item is enchanted;
+    -- the buff itself need not be active at scan time. apiCdSlot is set for on-use
+    -- enchants (engineering tinker) whose cooldown the API exposes.
+    local function addEnchant(slot, source, skillLine, label, defaultBuff, apiCdSlot, group, prio)
+        if not HasSkillLine(skillLine) then return end
+        local enchID = GetSlotEnchantID(slot)
+        if not enchID then return end
+        local knownName, knownBuff, knownCd = MatchKnownEnchant(slot)
+        list[#list + 1] = {
+            key = "ench:" .. enchID, source = source, slot = slot, enchantID = enchID,
+            name = knownName,                -- may be nil; resolved from the buff at display time
+            label = label,
+            icon = GetInventoryItemTexture("player", slot),   -- the gear piece's own icon
+            guessBuff = knownBuff or defaultBuff,
+            defaultCooldown = knownCd,       -- proc enchant hidden ICD default (e.g. embroidery 55s)
+            apiCdSlot = apiCdSlot,
+            group = group, prio = prio,
+        }
+    end
+
+    addTrinket(SLOT_TRINKET1)
+    addTrinket(SLOT_TRINKET2)
+    addEnchant(SLOT_BACK,   "cloak",  SKILL_TAILORING,   "Tailoring embroidery", nil,   nil,        nil,     nil) -- proc: manual hidden CD
+    addEnchant(SLOT_GLOVES, "gloves", SKILL_ENGINEERING, "Engineering tinker",   96228, SLOT_GLOVES, "onuse", 2)  -- on-use: shares a bar slot with Insignia
+    return list
+end
+
+-- Fetch (or lazily create) the saved settings for a detected item.
+local function GetItemSettings(entry)
+    local s = BCT.db.items[entry.key]
+    if not s then
+        s = { enabled = true, buffSpellID = entry.guessBuff, cooldown = entry.defaultCooldown or 0 }
+        BCT.db.items[entry.key] = s
+    else
+        -- backfill newly-known defaults without clobbering user edits
+        if s.buffSpellID == nil and entry.guessBuff then s.buffSpellID = entry.guessBuff end
+        if (s.cooldown == nil or s.cooldown == 0) and entry.defaultCooldown then s.cooldown = entry.defaultCooldown end
+    end
+    return s
+end
+
+-- ---------------------------------------------------------------------------
+-- Settings panel (Settings canvas API, with legacy fallback)
+-- ---------------------------------------------------------------------------
+local configPanel, configCards, configEmptyText, configSizeSlider = nil, {}, nil, nil
+local configAnchorRadios = nil
+
+local function UpdateBuffIcon(card)
+    local id = card.settings and card.settings.buffSpellID
+    local tex = id and GetSpellTexture and GetSpellTexture(id)
+    card.buffIcon:SetTexture(tex or "Interface\\Icons\\INV_Misc_QuestionMark")
+end
+
+local function CreateLabeledEdit(card, labelText, x, width)
+    local label = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    label:SetPoint("TOPLEFT", x, -44)
+    label:SetText(labelText)
+    local eb = CreateFrame("EditBox", nil, card, "InputBoxTemplate")
+    eb:SetSize(width, 20)
+    eb:SetPoint("TOPLEFT", label, "BOTTOMLEFT", 4, -2)
+    eb:SetAutoFocus(false)
+    eb:SetNumeric(true)
+    eb:SetMaxLetters(9)
+    eb:SetScript("OnEscapePressed", eb.ClearFocus)
+    eb:SetScript("OnEnterPressed", eb.ClearFocus)
+    eb.label = label
+    return eb
+end
+
+local function CreateCard(index)
+    local card = CreateFrame("Frame", nil, configPanel, "BackdropTemplate")
+    card:SetSize(600, 90)
+    card:SetBackdrop({
+        bgFile   = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1,
+    })
+    card:SetBackdropColor(1, 1, 1, 0.05)
+    card:SetBackdropBorderColor(0.4, 0.4, 0.4, 0.8)
+
+    -- item icon (in the list)
+    card.icon = card:CreateTexture(nil, "ARTWORK")
+    card.icon:SetSize(40, 40)
+    card.icon:SetPoint("TOPLEFT", 10, -8)
+    card.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+    card.name = card:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    card.name:SetPoint("TOPLEFT", card.icon, "TOPRIGHT", 10, -2)
+    card.name:SetPoint("RIGHT", card, "RIGHT", -110, 0)
+    card.name:SetJustifyH("LEFT")
+    card.name:SetWordWrap(false)
+
+    -- track toggle
+    card.track = CreateFrame("CheckButton", nil, card, "UICheckButtonTemplate")
+    card.track:SetSize(24, 24)
+    card.track:SetPoint("TOPRIGHT", -8, -8)
+    card.trackLabel = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    card.trackLabel:SetPoint("RIGHT", card.track, "LEFT", -2, 0)
+    card.trackLabel:SetText("Track")
+    card.track:SetScript("OnClick", function(btn)
+        if card.settings then card.settings.enabled = btn:GetChecked() and true or false end
+    end)
+
+    -- editable fields
+    card.buffID = CreateLabeledEdit(card, "Buff Spell ID", 60, 90)
+    card.buffID:SetScript("OnTextChanged", function(box)
+        if not card.settings then return end
+        card.settings.buffSpellID = tonumber(box:GetText())
+        UpdateBuffIcon(card)
+    end)
+
+    -- hidden-CD field: only shown for proc items; on-use items read the API cooldown
+    card.cd = CreateLabeledEdit(card, "Hidden CD (s)", 166, 70)
+    card.cd:SetScript("OnTextChanged", function(box)
+        if card.settings then card.settings.cooldown = tonumber(box:GetText()) or 0 end
+    end)
+    card.apiNote = card:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+    card.apiNote:SetPoint("TOPLEFT", 166, -50)
+    card.apiNote:SetText("cooldown: from API")
+    card.apiNote:Hide()
+
+    -- buff icon (in the item's settings area)
+    card.buffIconLabel = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    card.buffIconLabel:SetPoint("TOPLEFT", 330, -44)
+    card.buffIconLabel:SetText("Buff icon")
+    card.buffIcon = card:CreateTexture(nil, "ARTWORK")
+    card.buffIcon:SetSize(28, 28)
+    card.buffIcon:SetPoint("TOPLEFT", card.buffIconLabel, "BOTTOMLEFT", 4, -2)
+    card.buffIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+    -- "group with the primary" toggle (only shown for a secondary group member)
+    card.group = CreateFrame("CheckButton", nil, card, "UICheckButtonTemplate")
+    card.group:SetSize(24, 24)
+    card.group:SetPoint("TOPLEFT", 410, -42)
+    card.groupLabel = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    card.groupLabel:SetPoint("LEFT", card.group, "RIGHT", 2, 0)
+    card.groupLabel:SetText("Group with Conquest")
+    card.group:SetScript("OnClick", function(btn)
+        if card.settings then card.settings.grouped = btn:GetChecked() and true or false end
+    end)
+
+    return card
+end
+
+function BCT:RefreshConfig()
+    if not configPanel then return end
+    if configSizeSlider then configSizeSlider:SetValue(self.db.iconSize) end   -- sync with /bct size
+    if configAnchorRadios then
+        for _, rb in ipairs(configAnchorRadios) do rb:SetChecked(rb.value == (self.pos.anchor or "LEFT")) end
+    end
+    local items = DetectItems()
+
+    for i, entry in ipairs(items) do
+        local card = configCards[i]
+        if not card then card = CreateCard(i); configCards[i] = card end
+        card:ClearAllPoints()
+        card:SetPoint("TOPLEFT", 16, -160 - (i - 1) * 100)
+        card:Show()
+
+        local s = GetItemSettings(entry)
+        card.entry, card.settings = entry, s
+
+        card.icon:SetTexture(entry.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+        card.name:SetText(entry.name or SpellName(s.buffSpellID) or entry.label or "?")
+        card.track:SetChecked(s.enabled ~= false)
+        card.buffID:SetText(s.buffSpellID and tostring(s.buffSpellID) or "")
+
+        if entry.apiCdSlot then
+            -- on-use item: cooldown comes from the API, no manual field
+            card.cd:Hide(); card.cd.label:Hide()
+            card.apiNote:Show()
+        else
+            -- proc item: manual hidden ICD
+            card.apiNote:Hide()
+            card.cd.label:Show(); card.cd:Show()
+            card.cd:SetText((s.cooldown and s.cooldown > 0) and tostring(s.cooldown) or "")
+        end
+
+        -- grouping toggle only for a secondary group member (e.g. gloves + Conquest)
+        if entry.group and (entry.prio or 1) > 1 then
+            card.group:Show(); card.groupLabel:Show()
+            card.group:SetChecked(s.grouped ~= false)
+        else
+            card.group:Hide(); card.groupLabel:Hide()
+        end
+        UpdateBuffIcon(card)
+    end
+    for i = #items + 1, #configCards do configCards[i]:Hide() end
+    if configEmptyText then configEmptyText:SetShown(#items == 0) end
+end
+
+local function BuildConfigPanel()
+    configPanel = CreateFrame("Frame", "BurstCooldownTrackerConfig", UIParent)
+    configPanel.name = "Burst Cooldown Tracker"
+
+    local title = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalHuge")
+    title:SetPoint("TOPLEFT", 16, -16)
+    title:SetText("Burst Cooldown Tracker")
+
+    local sub = configPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
+    sub:SetPoint("RIGHT", configPanel, "RIGHT", -16, 0)
+    sub:SetJustifyH("LEFT")
+    sub:SetText("Detected burst items. Toggle tracking and correct the buff spell ID / cooldown if auto-detection was wrong.")
+
+    -- bar icon size slider
+    configSizeSlider = CreateFrame("Slider", "BurstCooldownTrackerSizeSlider", configPanel, "OptionsSliderTemplate")
+    configSizeSlider:SetPoint("TOPLEFT", 24, -86)
+    configSizeSlider:SetWidth(220)
+    configSizeSlider:SetMinMaxValues(16, 128)
+    configSizeSlider:SetValueStep(2)
+    configSizeSlider:SetObeyStepOnDrag(true)
+    _G[configSizeSlider:GetName() .. "Low"]:SetText("16")
+    _G[configSizeSlider:GetName() .. "High"]:SetText("128")
+    local sliderText = _G[configSizeSlider:GetName() .. "Text"]
+    sliderText:SetText("Bar icon size: " .. BCT.db.iconSize)
+    configSizeSlider:SetValue(BCT.db.iconSize)
+    configSizeSlider:SetScript("OnValueChanged", function(_, value)
+        value = math.floor(value)
+        sliderText:SetText("Bar icon size: " .. value)
+        BCT:SetIconSize(value)
+    end)
+
+    -- bar anchor / grow direction
+    local anchorLabel = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    anchorLabel:SetPoint("TOPLEFT", 24, -124)
+    anchorLabel:SetText("Bar anchor:")
+    configAnchorRadios = {}
+    local opts = { { "LEFT", "Left" }, { "CENTER", "Center" }, { "RIGHT", "Right" } }
+    local prev = anchorLabel
+    for i, o in ipairs(opts) do
+        local rb = CreateFrame("CheckButton", nil, configPanel, "UIRadioButtonTemplate")
+        rb:SetPoint("LEFT", prev, "RIGHT", (i == 1) and 12 or 44, 0)
+        rb.value = o[1]
+        local lbl = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+        lbl:SetPoint("LEFT", rb, "RIGHT", 2, 0)
+        lbl:SetText(o[2])
+        rb:SetScript("OnClick", function(self)
+            BCT.pos.anchor = self.value
+            for _, other in ipairs(configAnchorRadios) do other:SetChecked(other == self) end
+            BCT:ApplyPosition()
+        end)
+        configAnchorRadios[i] = rb
+        prev = lbl
+    end
+
+    configEmptyText = configPanel:CreateFontString(nil, "ARTWORK", "GameFontDisableLarge")
+    configEmptyText:SetPoint("TOPLEFT", 16, -160)
+    configEmptyText:SetText("No burst items detected (no trinkets, cloak or glove enchant).")
+    configEmptyText:Hide()
+
+    configPanel:SetScript("OnShow", function() BCT:RefreshConfig() end)
+    configPanel:SetScript("OnHide", function() BCT:RebuildTracking() end)   -- apply edits
+
+    if Settings and Settings.RegisterCanvasLayoutCategory then
+        local cat = Settings.RegisterCanvasLayoutCategory(configPanel, configPanel.name)
+        Settings.RegisterAddOnCategory(cat)
+        BCT.configCategory = cat
+    elseif InterfaceOptions_AddCategory then
+        InterfaceOptions_AddCategory(configPanel)
+    end
+end
+
+function BCT:OpenConfig()
+    if BCT.configCategory and Settings and Settings.OpenToCategory then
+        Settings.OpenToCategory(BCT.configCategory:GetID())
+    elseif InterfaceOptionsFrame_OpenToCategory and configPanel then
+        InterfaceOptionsFrame_OpenToCategory(configPanel)   -- call twice (Blizzard quirk)
+        InterfaceOptionsFrame_OpenToCategory(configPanel)
+    else
+        Print("settings UI unavailable")
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Iteration 3: drive the tracking panel from the item settings.
+--   * a tracked buff appears  -> "active" state, buff timer (real aura remaining)
+--   * the buff fades          -> "cooldown" state, cooldown timer
+-- The cooldown starts on the buff's rising edge (activation), so it runs
+-- concurrently with the buff, matching how on-use items behave.
+-- ---------------------------------------------------------------------------
+local tracked = {}       -- parallel to BCT.data: per-icon tracking state
+local trackBuffs = {}    -- spellID -> expiration (rebuilt each tick)
+
+local function ScanTrackedBuffs()
+    wipe(trackBuffs)
+    if not UnitBuff then return end
+    local i = 1
+    while true do
+        local name, _, _, _, _, expiration, _, _, _, spellID = UnitBuff("player", i)
+        if not name then break end
+        if spellID then trackBuffs[spellID] = expiration or 0 end
+        i = i + 1
+    end
+end
+
+-- Rebuild the tracked set from current equipment + saved settings (enabled items
+-- that have a buff spellID), and hand one icon per item to the visual layer.
+-- tracked is a list of "slots"; each slot has one or more members. Members that
+-- share a group live on the same slot and are shown one at a time by priority.
+function BCT:RebuildTracking()
+    wipe(tracked)
+    local slots, byGroup = {}, {}
+
+    for _, entry in ipairs(DetectItems()) do
+        local s = GetItemSettings(entry)
+        if s.enabled ~= false and s.buffSpellID then
+            local m = {
+                icon        = entry.icon,
+                buffSpellID = s.buffSpellID,
+                apiCdSlot   = entry.apiCdSlot,   -- read real cooldown from this slot, or nil
+                icd         = s.cooldown or 0,   -- manual hidden ICD (proc items only)
+                prio        = entry.prio or 1,
+            }
+            -- a secondary member joins its group only if grouping is enabled;
+            -- otherwise it becomes its own independent bar slot
+            local joinGroup = entry.group
+            if entry.group and (entry.prio or 1) > 1 and s.grouped == false then
+                joinGroup = nil
+            end
+            if joinGroup then
+                local slot = byGroup[joinGroup]
+                if not slot then
+                    slot = { members = {} }
+                    byGroup[joinGroup] = slot
+                    slots[#slots + 1] = slot
+                end
+                slot.members[#slot.members + 1] = m
+            else
+                slots[#slots + 1] = { members = { m } }
+            end
+        end
+    end
+
+    -- order members within a grouped slot by priority (primary first)
+    for _, slot in ipairs(slots) do
+        if #slot.members > 1 then
+            table.sort(slot.members, function(a, b) return (a.prio or 1) < (b.prio or 1) end)
+        end
+    end
+
+    -- order slots: proc (hidden-ICD) first, then API-cooldown; a slot's type is
+    -- its primary member's
+    local procSlots, apiSlots = {}, {}
+    for _, slot in ipairs(slots) do
+        if slot.members[1].apiCdSlot then apiSlots[#apiSlots + 1] = slot else procSlots[#procSlots + 1] = slot end
+    end
+    for _, slot in ipairs(procSlots) do tracked[#tracked + 1] = slot end
+    for _, slot in ipairs(apiSlots)  do tracked[#tracked + 1] = slot end
+
+    local data = {}
+    for i, slot in ipairs(tracked) do
+        data[i] = { texture = slot.members[1].icon, state = "ready" }
+    end
+    self:SetData(data)
+end
+
+-- Cooldown for a tracked item -> start, duration (or nil when ready).
+--   * on-use item (apiCdSlot) : real GetInventoryItemCooldown for that slot
+--   * proc item               : manual hidden ICD, started on the buff's rising edge
+local function TrackedCooldown(t, now)
+    if t.apiCdSlot then
+        local start, duration = GetInventoryItemCooldown("player", t.apiCdSlot)
+        if start and start > 0 and duration and duration > 1.5 then
+            return start, duration
+        end
+        return nil
+    end
+    if t.icd and t.icd > 0 and t.cdEnd and now < t.cdEnd then
+        return t.cdEnd - t.icd, t.icd
+    end
+    return nil
+end
+
+-- Update one member's live state (active / cooldown / ready) in place.
+local function UpdateMember(m, now)
+    local exp = trackBuffs[m.buffSpellID]
+    local buffRemain = exp and (exp - now) or 0
+    local buffUp = buffRemain > 0.05
+
+    -- proc items only: start the manual ICD on the buff's rising edge
+    if not m.apiCdSlot and buffUp and not m.buffWasUp and m.icd > 0 then
+        m.cdEnd = now + m.icd
+    end
+    m.buffWasUp = buffUp
+
+    if buffUp then
+        m.state, m.remaining, m.cdStart, m.cdDuration = "active", buffRemain, nil, nil
+        return
+    end
+    local start, duration = TrackedCooldown(m, now)
+    if start and duration and (start + duration - now) > 0 then
+        m.state, m.remaining, m.cdStart, m.cdDuration = "cooldown", start + duration - now, start, duration
+    else
+        m.state, m.remaining, m.cdStart, m.cdDuration = "ready", nil, nil, nil
+    end
+end
+
+local trackAcc = 0
+local function TrackingUpdate(_, elapsed)
+    trackAcc = trackAcc + elapsed
+    if trackAcc < 0.1 then return end
+    trackAcc = 0
+    if #tracked == 0 then return end
+
+    ScanTrackedBuffs()
+    local now = GetTime()
+    for i, slot in ipairs(tracked) do
+        local d = BCT.data[i]
+        if d then
+            -- update every member (keeps ICD edges live even for the hidden one)
+            for _, m in ipairs(slot.members) do UpdateMember(m, now) end
+
+            -- show the first member (by priority) that isn't on cooldown; if all
+            -- are on cooldown, show the one that comes off cooldown soonest
+            local chosen
+            for _, m in ipairs(slot.members) do
+                if m.state ~= "cooldown" then chosen = m; break end
+            end
+            if not chosen then
+                for _, m in ipairs(slot.members) do
+                    if not chosen or (m.remaining or math.huge) < (chosen.remaining or math.huge) then
+                        chosen = m
+                    end
+                end
+            end
+
+            d.texture    = chosen.icon
+            d.state      = chosen.state
+            d.remaining  = chosen.remaining
+            d.cdStart    = chosen.cdStart
+            d.cdDuration = chosen.cdDuration
+        end
+    end
+    BCT:Render()
+end
+
+SLASH_BURSTCOOLDOWNTRACKER1 = "/bct"
+SlashCmdList["BURSTCOOLDOWNTRACKER"] = function(msg)
+    msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local cmd, arg = msg:match("^(%S*)%s*(.*)$")
+    cmd = (cmd or ""):lower()
+
+    if cmd == "" or cmd == "toggle" then
+        BCT.db.shown = not BCT.db.shown
+        BCT:ApplyVisibility()
+        Print(BCT.db.shown and "shown" or "hidden")
+
+    elseif cmd == "size" then
+        local n = tonumber(arg)
+        if not n then Print("current size: " .. BCT.db.iconSize) return end
+        BCT:SetIconSize(n)
+        Print("icon size: " .. BCT.db.iconSize)
+
+    elseif cmd == "lock" then
+        BCT.db.locked = true
+        Print("frame locked")
+
+    elseif cmd == "unlock" then
+        BCT.db.locked = false
+        Print("frame unlocked — drag with left mouse button")
+
+    elseif cmd == "reset" then
+        BCT.pos.x, BCT.pos.y = 0, 150
+        BCT:ApplyPosition()
+        Print("position reset")
+
+    elseif cmd == "scan" then
+        BCT:ReportEquipment()
+
+    elseif cmd == "config" or cmd == "options" then
+        BCT:OpenConfig()
+
+    else
+        Print("commands: /bct (show/hide), config, size <n>, lock, unlock, reset, scan")
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Bootstrap
+-- ---------------------------------------------------------------------------
+local eventFrame = CreateFrame("Frame")
+eventFrame:RegisterEvent("PLAYER_LOGIN")
+eventFrame:SetScript("OnEvent", function(self, event)
+    if event == "PLAYER_LOGIN" then
+        InitDB()
+        CreateAnchor()
+        BCT:ApplyPosition()
+        BCT:ApplyVisibility()
+        -- wrap panel setup so a template mismatch can't break addon load
+        local ok, err = pcall(BuildConfigPanel)
+        if not ok then Print("config panel failed: " .. tostring(err)) end
+
+        BCT:RebuildTracking()
+        anchor:SetScript("OnUpdate", TrackingUpdate)
+        self:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
+        Print("loaded. /bct for commands.")
+
+        -- equipped item info may not be cached yet at login; rescan a moment later
+        if C_Timer and C_Timer.After then
+            C_Timer.After(2, function() BCT:RebuildTracking() end)
+        end
+
+    elseif event == "PLAYER_EQUIPMENT_CHANGED" then
+        BCT:RebuildTracking()
+    end
+end)

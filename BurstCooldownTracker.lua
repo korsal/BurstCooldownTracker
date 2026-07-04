@@ -477,17 +477,29 @@ local function DetectItems()
     -- Only tracked when the player has that profession AND the item is enchanted;
     -- the buff itself need not be active at scan time. apiCdSlot is set for on-use
     -- enchants (engineering tinker) whose cooldown the API exposes.
-    local function addEnchant(slot, source, skillLine, label, defaultBuff, apiCdSlot, group, prio)
+    local function addEnchant(slot, source, skillLine, label, defaultBuff, apiCdSlot, group, prio, requireUse)
         if not HasSkillLine(skillLine) then return end
         local enchID = GetSlotEnchantID(slot)
-        if not enchID then return end
+        if not enchID then return end   -- no enchant in the slot at all
         local knownName, knownBuff, knownCd = MatchKnownEnchant(slot)
+
+        local useBuff
+        if requireUse then
+            -- an engineering tinker is ON-USE; a plain glove enchant (or an empty
+            -- socket / no enhancement) is not a burst source, so require a use effect
+            local link = GetInventoryItemLink("player", slot)
+            local useName, useID
+            if link and GetItemSpell then useName, useID = GetItemSpell(link) end
+            if not useName and not knownName then return end
+            useBuff = useID
+        end
+
         list[#list + 1] = {
             key = "ench:" .. enchID, source = source, slot = slot, enchantID = enchID,
             name = knownName,                -- may be nil; resolved from the buff at display time
             label = label,
             icon = GetInventoryItemTexture("player", slot),   -- the gear piece's own icon
-            guessBuff = knownBuff or defaultBuff,
+            guessBuff = knownBuff or useBuff or defaultBuff,
             defaultCooldown = knownCd,       -- proc enchant hidden ICD default (e.g. embroidery 55s)
             apiCdSlot = apiCdSlot,
             group = group, prio = prio,
@@ -496,8 +508,8 @@ local function DetectItems()
 
     addTrinket(SLOT_TRINKET1)
     addTrinket(SLOT_TRINKET2)
-    addEnchant(SLOT_BACK,   "cloak",  SKILL_TAILORING,   "Tailoring embroidery", nil,   nil,        nil,     nil) -- proc: manual hidden CD
-    addEnchant(SLOT_GLOVES, "gloves", SKILL_ENGINEERING, "Engineering tinker",   96228, SLOT_GLOVES, "onuse", 2)  -- on-use: shares a bar slot with Insignia
+    addEnchant(SLOT_BACK,   "cloak",  SKILL_TAILORING,   "Tailoring embroidery", nil,   nil,        nil,     nil)       -- proc embroidery
+    addEnchant(SLOT_GLOVES, "gloves", SKILL_ENGINEERING, "Engineering tinker",   96228, SLOT_GLOVES, "onuse", 2, true)  -- on-use tinker only
     return list
 end
 

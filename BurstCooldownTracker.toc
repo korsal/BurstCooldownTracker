@@ -1,8 +1,8 @@
 ## Interface: 50504
 ## Title: Burst Cooldown Tracker
-## Notes: Tracks burst (major offensive) cooldowns.
+## Notes: Icon bar for your burst cooldowns - PvP trinkets, profession procs (embroideries/tinkers) and custom spells. Shows ready / buff-active / cooldown at a glance.
 ## Author: Igor
-## Version: 0.1.0
+## Version: 1.0.0
 ## SavedVariables: BurstCooldownTrackerDB
 
 BurstCooldownTracker.lua

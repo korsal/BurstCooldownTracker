@@ -37,7 +37,8 @@ Cooldown Tracker) to:
 
 - toggle tracking per source,
 - fix a **Buff Spell ID** or **Hidden CD** if auto-detection was wrong,
-- add **custom spells** (Spell ID + Buff ID),
+- add **custom spells** — type a Spell ID, or **pick an ability from your
+  spellbook** (a scrollable list of your cooldown abilities),
 - set the **bar icon size** and **anchor / grow direction**,
 - group items that share a slot (e.g. on-use trinket + Synapse Springs).
 
@@ -51,8 +52,8 @@ Settings are saved **per character**.
 | `/bct config` | open the options panel |
 | `/bct size <n>` | bar icon size (16–128) |
 | `/bct lock` / `/bct unlock` | lock / drag the bar |
-| `/bct reset` | reset bar position |
-| `/bct scan` | print equipped trinkets + enchant IDs (diagnostics) |
+| `/bct reset` | reset this character's settings (reloads UI) |
+| `/bct scan` | print equipped trinkets, enchant IDs and current buffs (diagnostics) |
 
 ## Notes
 

@@ -181,7 +181,8 @@ The `> 1.5` guard ignores the GCD-length blip.
 | `ScanTrackedBuffs` / `UpdateMember` / `TrackedCooldown` | per-tick buff scan / member state / cooldown source |
 | `TrackingUpdate` | the throttled driver that feeds `BCT.data` |
 | `BuildConfigPanel` / `BCT:RefreshConfig` / `CreateCard` | settings panel / repopulate / one card |
-| `BCT:OpenConfig` / `BCT:ReportEquipment` | open panel / `/bct scan` chat dump |
+| `GetPlayerSpells` | spellbook abilities with a cooldown, for the Pick-a-spell list |
+| `BCT:OpenConfig` / `BCT:ReportEquipment` | open panel / `/bct scan` chat dump (equipment + current buffs) |
 
 ---
 
@@ -249,7 +250,8 @@ Editable tables — one line adds a source:
 
 - **`KNOWN_ITEMS`** — trinkets matched by **name substring** (season prefix
   ignored; the buff id is constant per type across seasons). Fields
-  `pat, buff, apiCd, cooldown, group, prio`.
+  `pat, buff, apiCd, cooldown, group, prio`. All six PvP types are filled
+  (Badge on-use / Insignia proc × Conquest/Dominance/Victory).
 - **`KNOWN_ENCHANTS`** — embroideries/tinkers matched by a **tooltip-line
   substring**. Fields `pat, name, buff, cooldown`.
 - **`IGNORED_ITEMS`** — name substrings never tracked (Medallion / Emblem).
@@ -259,17 +261,24 @@ Editable tables — one line adds a source:
 Built once under `pcall`, registered via `Settings.RegisterCanvasLayoutCategory`
 (legacy `InterfaceOptions_AddCategory` fallback). Fixed header — **Bar icon
 size** slider (`OptionsSliderTemplate`, applies live), **Bar anchor** radio group
-(`UIRadioButtonTemplate`), **Add spell** row (Spell ID + Buff ID → Add) — above a
-**scrollable card list** (`UIPanelScrollFrameTemplate` + content frame, mouse
-wheel + scrollbar).
+(`UIRadioButtonTemplate`), and an **Add spell** row — above a **scrollable card
+list** (`UIPanelScrollFrameTemplate` + content frame, mouse wheel + scrollbar).
+
+**Add spell** row: a *Spell ID* box + *Add*, or a **Pick a spell…** button that
+opens a custom **scrollable popup** of the character's spellbook abilities that
+have a real cooldown (`GetPlayerSpells` — active, non-passive, `GetSpellBaseCooldown
+> 1.5s`, sorted by name; icon + name rows). Selecting a row adds it immediately.
+An added spell's buff defaults to the ability itself (`buffSpellID = spellID`),
+so no buff id is typed.
 
 Each **card** (`RefreshConfig` shows/hides parts by source type): item icon +
-name, *Track* checkbox, *Buff Spell ID*, then either *Hidden CD* (procs) or
-nothing (API-cooldown), a large centered *buff icon* (live-updates from the buff
+name, *Track* checkbox, and a field row. *Buff Spell ID* shows only when the buff
+differs from the source (hidden when `buffSpellID == spellID` — i.e. spells whose
+buff is themselves). Then either *Hidden CD* (procs) or nothing (API-cooldown),
+sharing its slot with the *Stacks Buff ID* field (custom spells only; mutually
+exclusive proc-vs-spell). A large centered *buff icon* (live-updates from the buff
 id), and — only where relevant — a *Group with Badge* toggle (secondary group
-member), a *Stacks Buff ID* field (custom spells), or a *Remove* button (custom
-spells). The *Hidden CD* and *Stacks* fields share the same slot (mutually
-exclusive: proc vs spell).
+member) or a *Remove* button (custom spells).
 
 ---
 
@@ -279,9 +288,9 @@ exclusive: proc vs spell).
 - **`/bct config`** (or `options`) — open the settings panel.
 - **`/bct size <n>`** — set bar icon size (16–128), applies live.
 - **`/bct lock`** / **`/bct unlock`** — freeze / allow dragging the bar.
-- **`/bct reset`** — reset bar position.
+- **`/bct reset`** — wipe **this character's** settings and reload (`chars[key] = nil`).
 - **`/bct scan`** — chat dump of equipped trinkets + cloak/glove enchant ids
-  (diagnostics; the original iteration-1 report).
+  **and the player's current buffs** (id / name) — used to find a proc's buff id.
 
 ---
 
@@ -329,3 +338,6 @@ When porting to another branch, re-verify: the `.toc` interface number; the
   cooldown, so proc sources rely on the `cooldown` value (from the database or
   the *Hidden CD* field), timed from the buff's rising edge — an estimate, not a
   synced timer.
+- **Lightweave Embroidery buff unconfirmed.** The other embroideries are filled
+  (Swordguard 125489, Darkglow 125488); Lightweave is likely 125487 by the
+  sequential pattern but is left out until verified in-game (`/bct scan`).

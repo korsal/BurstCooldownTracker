@@ -50,18 +50,18 @@ BCT.data = {}     -- current entries being displayed (see SetData)
 -- ===========================================================================
 local KNOWN_ITEMS = {
     -- on-use "Badge of <type>" (groups with Synapse); buff same across seasons
-    { pat = "Badge of Conquest",     buff = 126690, group = "onuse", prio = 1, apiCd = true },
- -- { pat = "Badge of Dominance",    buff = nil,    group = "onuse", prio = 1, apiCd = true },
- -- { pat = "Badge of Victory",      buff = nil,    group = "onuse", prio = 1, apiCd = true },
+    { pat = "Badge of Conquest",     buff = 126690, group = "onuse", prio = 1, apiCd = true },  -- Strength
+    { pat = "Badge of Dominance",    buff = 126683, group = "onuse", prio = 1, apiCd = true },  -- Intellect
+    { pat = "Badge of Victory",      buff = 126679, group = "onuse", prio = 1, apiCd = true },  -- Agility
     -- proc "Insignia of <type>" (own slot, hidden ICD)
-    { pat = "Insignia of Conquest",  buff = 126707, cooldown = 55 },
- -- { pat = "Insignia of Dominance", buff = nil,    cooldown = 55 },
- -- { pat = "Insignia of Victory",   buff = nil,    cooldown = 55 },
+    { pat = "Insignia of Conquest",  buff = 126707, cooldown = 55 },  -- Strength
+    { pat = "Insignia of Dominance", buff = 126705, cooldown = 55 },  -- Intellect
+    { pat = "Insignia of Victory",   buff = 126700, cooldown = 55 },  -- Agility
 }
 
 local KNOWN_ENCHANTS = {
     { pat = "Swordguard Embroidery", name = "Swordguard Embroidery", buff = 125489, cooldown = 55 },
-    { pat = "Darkglow Embroidery",   name = "Darkglow Embroidery",   cooldown = 55 },
+    { pat = "Darkglow Embroidery",   name = "Darkglow Embroidery",   buff = 125488, cooldown = 55 },
     { pat = "Lightweave Embroidery", name = "Lightweave Embroidery", cooldown = 55 },
     { pat = "Synapse Springs",       name = "Synapse Springs" },   -- on-use tinker (API cd)
     { pat = "Phase Fingers",         name = "Phase Fingers" },     -- on-use tinker (API cd)
@@ -73,6 +73,7 @@ local IGNORED_ITEMS = {
     "Gladiator's Emblem",
     "Gladiator's Medallion",
 }
+
 
 -- ---------------------------------------------------------------------------
 -- SavedVariables defaults (visual/layout only)
@@ -395,11 +396,23 @@ local function ReportEnchant(label, slot)
 end
 
 function BCT:ReportEquipment()
-    Print("=== equipment (iteration 1) ===")
+    Print("=== equipment ===")
     Print("Trinket 1: " .. (GetInventoryItemLink("player", SLOT_TRINKET1) or "|cff888888none|r"))
     Print("Trinket 2: " .. (GetInventoryItemLink("player", SLOT_TRINKET2) or "|cff888888none|r"))
     ReportEnchant("Cloak (tailoring)", SLOT_BACK)
     ReportEnchant("Gloves (engineering)", SLOT_GLOVES)
+
+    -- current buffs — proc a trinket/enchant, then read its Buff Spell ID here
+    Print("=== current buffs (id / name) ===")
+    if UnitBuff then
+        local i = 1
+        while true do
+            local nm, _, _, _, _, _, _, _, _, sid = UnitBuff("player", i)
+            if not nm then break end
+            print(string.format("  |cffffff00%s|r / %s", tostring(sid), nm))
+            i = i + 1
+        end
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -539,6 +552,7 @@ local function DetectItems()
             spellCd = spellID,
         }
     end
+
     return list
 end
 
@@ -706,7 +720,14 @@ function BCT:RefreshConfig()
         card.icon:SetTexture(entry.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
         card.name:SetText(entry.name or SpellName(s.buffSpellID) or entry.label or "?")
         card.track:SetChecked(s.enabled ~= false)
-        card.buffID:SetText(s.buffSpellID and tostring(s.buffSpellID) or "")
+
+        -- hide the Buff Spell ID field when the buff IS the ability itself (buff == spell)
+        if entry.spellID and s.buffSpellID == entry.spellID then
+            card.buffID:Hide(); card.buffID.label:Hide()
+        else
+            card.buffID.label:Show(); card.buffID:Show()
+            card.buffID:SetText(s.buffSpellID and tostring(s.buffSpellID) or "")
+        end
 
         if entry.apiCdSlot or entry.spellCd then
             -- on-use item / spell: cooldown comes from the API, no manual field
@@ -745,6 +766,41 @@ function BCT:RefreshConfig()
         configContent:SetWidth(configScroll:GetWidth())
         configContent:SetHeight(math.max(1, #items * 100 + 8))
     end
+end
+
+-- The character's active (non-passive) spellbook abilities, for the picker.
+local function GetPlayerSpells()
+    local out = {}
+    if not (GetNumSpellTabs and GetSpellTabInfo and GetSpellBookItemInfo) then return out end
+    local seen = {}
+    for t = 1, GetNumSpellTabs() do
+        local _, _, offset, numSpells, _, offspec = GetSpellTabInfo(t)
+        offset, numSpells = offset or 0, numSpells or 0
+        if (offspec or 0) == 0 then   -- active spec / general only
+            for i = offset + 1, offset + numSpells do
+                local stype, sid = GetSpellBookItemInfo(i, "spell")
+                if stype == "SPELL" and sid and not seen[sid]
+                   and not (IsPassiveSpell and IsPassiveSpell(i, "spell")) then
+                    seen[sid] = true
+                    -- keep only abilities with a real cooldown (burst-worthy); if the
+                    -- cooldown API is missing, don't filter (show everything)
+                    local include = true
+                    if GetSpellBaseCooldown then
+                        include = (GetSpellBaseCooldown(sid) or 0) > 1500
+                    end
+                    if include then
+                        out[#out + 1] = {
+                            id = sid,
+                            name = (GetSpellBookItemName and GetSpellBookItemName(i, "spell")) or ("Spell " .. sid),
+                            icon = SpellIcon(sid),
+                        }
+                    end
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return (a.name or "") < (b.name or "") end)
+    return out
 end
 
 local function BuildConfigPanel()
@@ -802,41 +858,103 @@ local function BuildConfigPanel()
         prev = lbl
     end
 
-    -- add a custom spell: Spell ID + Buff ID -> tracked (cooldown read from API)
+    -- add a custom spell: type a Spell ID, or pick one from your spellbook
+    -- (its buff is the ability itself; cooldown read from the API)
     local addLabel = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
     addLabel:SetPoint("TOPLEFT", 24, -166)
     addLabel:SetText("Add spell:")
 
-    local sidL = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-    sidL:SetPoint("TOPLEFT", 112, -156); sidL:SetText("Spell ID")
-    local sidBox = CreateFrame("EditBox", nil, configPanel, "InputBoxTemplate")
-    sidBox:SetSize(90, 20); sidBox:SetPoint("TOPLEFT", 116, -170)
-    sidBox:SetAutoFocus(false); sidBox:SetNumeric(true); sidBox:SetMaxLetters(9)
-    sidBox:SetScript("OnEscapePressed", sidBox.ClearFocus)
-
-    local bidL = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-    bidL:SetPoint("TOPLEFT", 218, -156); bidL:SetText("Buff ID")
-    local bidBox = CreateFrame("EditBox", nil, configPanel, "InputBoxTemplate")
-    bidBox:SetSize(90, 20); bidBox:SetPoint("TOPLEFT", 222, -170)
-    bidBox:SetAutoFocus(false); bidBox:SetNumeric(true); bidBox:SetMaxLetters(9)
-    bidBox:SetScript("OnEscapePressed", bidBox.ClearFocus)
-
-    local addBtn = CreateFrame("Button", nil, configPanel, "UIPanelButtonTemplate")
-    addBtn:SetSize(60, 22); addBtn:SetPoint("TOPLEFT", 322, -169)
-    addBtn:SetText("Add")
-    local function doAddSpell()
-        local sid = tonumber(sidBox:GetText())
+    local function addSpellByID(sid)
         if not sid then return end
         local s = BCT.db.spells[sid] or { enabled = true }
-        s.buffSpellID = tonumber(bidBox:GetText())
+        s.buffSpellID = sid            -- the ability's buff is itself
         BCT.db.spells[sid] = s
-        sidBox:SetText(""); bidBox:SetText("")
-        sidBox:ClearFocus(); bidBox:ClearFocus()
         BCT:RefreshConfig()
     end
-    addBtn:SetScript("OnClick", doAddSpell)
-    sidBox:SetScript("OnEnterPressed", doAddSpell)
-    bidBox:SetScript("OnEnterPressed", doAddSpell)
+
+    local sidL = configPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    sidL:SetPoint("TOPLEFT", 96, -156); sidL:SetText("Spell ID")
+    local sidBox = CreateFrame("EditBox", nil, configPanel, "InputBoxTemplate")
+    sidBox:SetSize(70, 20); sidBox:SetPoint("TOPLEFT", 100, -170)
+    sidBox:SetAutoFocus(false); sidBox:SetNumeric(true); sidBox:SetMaxLetters(9)
+    sidBox:SetScript("OnEscapePressed", sidBox.ClearFocus)
+    local function doAddTyped()
+        addSpellByID(tonumber(sidBox:GetText()))
+        sidBox:SetText(""); sidBox:ClearFocus()
+    end
+    sidBox:SetScript("OnEnterPressed", doAddTyped)
+
+    local addBtn = CreateFrame("Button", nil, configPanel, "UIPanelButtonTemplate")
+    addBtn:SetSize(50, 22); addBtn:SetPoint("TOPLEFT", 176, -169)
+    addBtn:SetText("Add")
+    addBtn:SetScript("OnClick", doAddTyped)
+
+    -- or pick a cooldown ability from the character's spellbook (scrollable list)
+    local pickerBtn = CreateFrame("Button", nil, configPanel, "UIPanelButtonTemplate")
+    pickerBtn:SetSize(200, 22); pickerBtn:SetPoint("TOPLEFT", 250, -168)
+    pickerBtn:SetText("Pick a spell…")
+
+    local pop = CreateFrame("Frame", nil, configPanel, "BackdropTemplate")
+    pop:SetSize(220, 240)
+    pop:SetPoint("TOPLEFT", pickerBtn, "BOTTOMLEFT", 0, -2)
+    pop:SetFrameStrata("DIALOG")
+    pop:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8",
+                      edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
+    pop:SetBackdropColor(0, 0, 0, 0.95)
+    pop:SetBackdropBorderColor(0.4, 0.4, 0.4, 1)
+    pop:Hide()
+
+    local popScroll = CreateFrame("ScrollFrame", nil, pop, "UIPanelScrollFrameTemplate")
+    popScroll:SetPoint("TOPLEFT", 6, -6)
+    popScroll:SetPoint("BOTTOMRIGHT", -26, 6)
+    local popContent = CreateFrame("Frame", nil, popScroll)
+    popContent:SetSize(1, 1)
+    popScroll:SetScrollChild(popContent)
+    popScroll:SetScript("OnMouseWheel", function(self, delta)
+        local sb = self.ScrollBar or _G[(self:GetName() or "") .. "ScrollBar"]
+        if sb then sb:SetValue(sb:GetValue() - delta * 30) end
+    end)
+
+    local popRows = {}
+    local function populatePicker()
+        local spells = {}
+        local ok, res = pcall(GetPlayerSpells)
+        if ok then spells = res end
+        for i, sp in ipairs(spells) do
+            local row = popRows[i]
+            if not row then
+                row = CreateFrame("Button", nil, popContent)
+                row:SetHeight(20)
+                row.ic = row:CreateTexture(nil, "ARTWORK")
+                row.ic:SetSize(16, 16); row.ic:SetPoint("LEFT", 2, 0)
+                row.ic:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.tx = row:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+                row.tx:SetPoint("LEFT", row.ic, "RIGHT", 4, 0)
+                row.tx:SetPoint("RIGHT", 0, 0)
+                row.tx:SetJustifyH("LEFT")
+                local hl = row:CreateTexture(nil, "HIGHLIGHT")
+                hl:SetAllPoints(); hl:SetColorTexture(1, 1, 1, 0.2)
+                row:SetScript("OnClick", function(self)
+                    addSpellByID(self.spellID); pop:Hide()
+                end)
+                popRows[i] = row
+            end
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", 0, -(i - 1) * 20)
+            row:SetPoint("RIGHT", popContent, "RIGHT", 0, 0)
+            row.ic:SetTexture(sp.icon)
+            row.tx:SetText(sp.name)
+            row.spellID = sp.id
+            row:Show()
+        end
+        for i = #spells + 1, #popRows do popRows[i]:Hide() end
+        popContent:SetWidth(popScroll:GetWidth())
+        popContent:SetHeight(math.max(1, #spells * 20))
+    end
+
+    pickerBtn:SetScript("OnClick", function()
+        if pop:IsShown() then pop:Hide() else populatePicker(); pop:Show() end
+    end)
 
     -- scrollable list of item/spell cards
     configScroll = CreateFrame("ScrollFrame", "BurstCooldownTrackerScroll", configPanel, "UIPanelScrollFrameTemplate")
@@ -914,7 +1032,7 @@ function BCT:RebuildTracking()
 
     for _, entry in ipairs(DetectItems()) do
         local s = GetItemSettings(entry)
-        local trackable = s.buffSpellID or entry.source == "spell"   -- spells track by their own cooldown even without a buff
+        local trackable = s.buffSpellID or entry.spellCd   -- custom spells track by their own cooldown even without a buff
         if s.enabled ~= false and trackable then
             local m = {
                 icon        = entry.icon,
@@ -952,11 +1070,12 @@ function BCT:RebuildTracking()
         end
     end
 
-    -- order slots: proc (hidden-ICD) first, then API-cooldown; a slot's type is
-    -- its primary member's
+    -- order slots: proc (manual hidden-ICD) first, then API-cooldown (item on-use /
+    -- custom spell); a slot's type is its primary member's
     local procSlots, apiSlots = {}, {}
     for _, slot in ipairs(slots) do
-        if slot.members[1].apiCdSlot then apiSlots[#apiSlots + 1] = slot else procSlots[#procSlots + 1] = slot end
+        local m1 = slot.members[1]
+        if m1.apiCdSlot or m1.spellCd then apiSlots[#apiSlots + 1] = slot else procSlots[#procSlots + 1] = slot end
     end
     for _, slot in ipairs(procSlots) do tracked[#tracked + 1] = slot end
     for _, slot in ipairs(apiSlots)  do tracked[#tracked + 1] = slot end
@@ -1089,9 +1208,12 @@ SlashCmdList["BURSTCOOLDOWNTRACKER"] = function(msg)
         Print("frame unlocked — drag with left mouse button")
 
     elseif cmd == "reset" then
-        BCT.pos.x, BCT.pos.y = 0, 150
-        BCT:ApplyPosition()
-        Print("position reset")
+        local key = (UnitName("player") or "?") .. "-" .. (GetRealmName() or "?")
+        if BurstCooldownTrackerDB and BurstCooldownTrackerDB.chars then
+            BurstCooldownTrackerDB.chars[key] = nil   -- wipe THIS character's settings
+        end
+        Print("settings reset for this character — reloading")
+        ReloadUI()
 
     elseif cmd == "scan" then
         BCT:ReportEquipment()

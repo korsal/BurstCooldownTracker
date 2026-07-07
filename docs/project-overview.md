@@ -27,9 +27,9 @@ BurstCooldownTracker/
 └── docs/project-overview.md   # this document
 ```
 
-Target client: **MoP Classic 5.5.4** (interface `50504`), modern engine.
-SavedVariables: `BurstCooldownTrackerDB`. Slash: `/bct` (+ `config`, `size`,
-`lock`/`unlock`, `reset`, `scan`).
+Version: **1.1.0**. Target client: **MoP Classic 5.5.4** (interface `50504`),
+modern engine. SavedVariables: `BurstCooldownTrackerDB`. Slash: `/bct` (+ `config`,
+`size`, `lock`/`unlock`, `reset`, `scan`).
 
 ---
 

@@ -1,23 +1,33 @@
 # Changelog
 
-## [1.0.0] - 2026-07-06
+## [1.1.0] - 2026-07-06
 
-Initial public release.
+### Added
+- **Add spell** can now **pick an ability from a scrollable list** of your
+  cooldown abilities — no need to look up spell IDs.
+- Full PvP trinket database — all six types (on-use *Badge* and proc *Insignia*
+  × Conquest / Dominance / Victory) recognised across seasons.
+
+### Changed
+- Adding a spell only needs a Spell ID (its buff is the ability itself); the
+  Buff Spell ID field is hidden when the buff equals the ability.
+- `/bct reset` now wipes **the current character's** settings (reloads UI).
+- `/bct scan` also lists your current buffs, to help find a proc's buff id.
+
+## [1.0.0] - 2026-07-04
+
+Initial release.
 
 ### Added
 - Movable icon bar with ready / buff-active / cooldown states, a per-icon timer,
   an animated glow while a buff is up, and a small corner stack counter (e.g.
   Tigereye Brew charges).
-- Automatic detection of equipped burst sources — PvP trinkets (all six types:
-  on-use *Badge* and proc *Insignia* × Conquest / Dominance / Victory), tailoring
-  cloak embroideries, and engineering glove tinkers — with buff IDs and cooldowns
-  from a built-in database. Non-burst trinkets (*Medallion* / *Emblem*) are
-  excluded.
-- Custom spell tracking — add by typing a Spell ID or by **picking an ability
-  from a scrollable list of your cooldown abilities**; remove per source.
+- Automatic detection of equipped burst sources — PvP trinkets, tailoring cloak
+  embroideries, and engineering glove tinkers — with buff IDs and cooldowns from
+  a built-in database. Non-burst trinkets (*Medallion* / *Emblem*) are excluded.
+- Custom spell tracking — add / remove by spell ID.
 - Settings panel: per-source Track toggle, editable Buff Spell ID / Hidden CD,
   live buff icon, slot grouping (e.g. on-use trinket + Synapse Springs), bar icon
   size, and bar anchor / grow direction. Scrollable card list.
 - Per-character settings.
-- Slash commands: `/bct`, `config`, `size`, `lock` / `unlock`, `reset` (wipe this
-  character's settings), `scan` (equipment + current buffs).
+- Slash commands: `/bct`, `config`, `size`, `lock` / `unlock`, `reset`, `scan`.

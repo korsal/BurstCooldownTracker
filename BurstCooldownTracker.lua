@@ -230,6 +230,16 @@ local function SetState(btn, state)
     end
 end
 
+-- Integer "display key" for a remaining time: it only changes when the shown
+-- text would change (whole seconds under a minute, whole minutes above). Used to
+-- skip the string.format + SetText churn on the 10 Hz OnUpdate when nothing the
+-- player can see has actually changed.
+local function TimerKey(remaining)
+    if not remaining or remaining <= 0 then return nil end
+    if remaining >= 60 then return -math.ceil(remaining / 60) end   -- negative = minutes bucket
+    return math.ceil(remaining)
+end
+
 -- Apply one entry's visuals to its icon button.
 local function ApplyIconState(btn, e)
     if e.texture and e.texture ~= btn._tex then   -- displayed item can change (merged slots)
@@ -238,13 +248,20 @@ local function ApplyIconState(btn, e)
     end
     SetState(btn, e.state or "ready")
 
-    if e.remaining and e.remaining > 0 then
-        btn.text:SetText(FormatTime(e.remaining))          -- buff / cooldown timer (center)
-    else
-        btn.text:SetText("")
+    -- buff / cooldown timer (center) — only rebuild the string when it changes,
+    -- so a running cooldown doesn't allocate a new string 10x/second
+    local key = TimerKey(e.remaining)
+    if key ~= btn._timerKey then
+        btn._timerKey = key
+        btn.text:SetText(key and FormatTime(e.remaining) or "")
     end
-    -- stack count: small, white, bottom-right corner
-    btn.stackText:SetText((e.stacks and e.stacks > 0) and tostring(e.stacks) or "")
+
+    -- stack count: small, white, bottom-right corner (same cache treatment)
+    local stacks = (e.stacks and e.stacks > 0) and e.stacks or nil
+    if stacks ~= btn._stackVal then
+        btn._stackVal = stacks
+        btn.stackText:SetText(stacks and tostring(stacks) or "")
+    end
 
     if e.state == "cooldown" and e.cdStart and e.cdDuration then
         if btn.cdStart ~= e.cdStart then
@@ -291,6 +308,8 @@ local function LayoutIcons()
         btn.state = nil          -- force SetState to re-apply on next render
         btn.text:SetText("")
         btn.stackText:SetText("")
+        btn._timerKey = nil      -- reset timer/stack caches (see ApplyIconState)
+        btn._stackVal = nil
         btn:Show()
     end
 

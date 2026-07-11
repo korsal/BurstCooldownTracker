@@ -1023,8 +1023,14 @@ end
 -- concurrently with the buff, matching how on-use items behave.
 -- ---------------------------------------------------------------------------
 local tracked = {}       -- parallel to BCT.data: per-icon tracking state
-local trackBuffs = {}    -- spellID -> expiration (rebuilt each tick)
+local trackBuffs = {}    -- spellID -> expiration (refreshed on UNIT_AURA)
 local trackStacks = {}   -- spellID -> stack count
+-- Player auras only change on UNIT_AURA, so re-scanning the whole buff list on
+-- every 10 Hz tick is wasted CPU. This flag is raised by UNIT_AURA and consumed
+-- by the tick, so we scan at most once per tick and skip it entirely when no
+-- aura changed. Remaining times are still recomputed each tick from the cached
+-- expiration, so the countdown stays smooth without re-scanning.
+local buffsDirty = true
 
 local function ScanTrackedBuffs()
     wipe(trackBuffs); wipe(trackStacks)
@@ -1104,6 +1110,7 @@ function BCT:RebuildTracking()
         data[i] = { texture = slot.members[1].icon, state = "ready" }
     end
     self:SetData(data)
+    buffsDirty = true   -- force a buff scan on the next tick for the new set
 end
 
 -- Cooldown for a tracked item -> start, duration (or nil when ready).
@@ -1168,7 +1175,10 @@ local function TrackingUpdate(_, elapsed)
     trackAcc = 0
     if #tracked == 0 then return end
 
-    ScanTrackedBuffs()
+    if buffsDirty then          -- only re-scan the buff list when an aura changed
+        ScanTrackedBuffs()
+        buffsDirty = false
+    end
     local now = GetTime()
     for i, slot in ipairs(tracked) do
         local d = BCT.data[i]
@@ -1263,6 +1273,9 @@ eventFrame:SetScript("OnEvent", function(self, event)
         BCT:RebuildTracking()
         anchor:SetScript("OnUpdate", TrackingUpdate)
         self:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
+        -- player auras drive the buff scan; unit-filtered so only the player's
+        -- aura changes wake us (not target/party/nameplate auras)
+        self:RegisterUnitEvent("UNIT_AURA", "player")
         Print("loaded. /bct for commands.")
 
         -- equipped item info may not be cached yet at login; rescan a moment later
@@ -1272,5 +1285,8 @@ eventFrame:SetScript("OnEvent", function(self, event)
 
     elseif event == "PLAYER_EQUIPMENT_CHANGED" then
         BCT:RebuildTracking()
+
+    elseif event == "UNIT_AURA" then
+        buffsDirty = true   -- an aura changed; the next tick will re-scan
     end
 end)

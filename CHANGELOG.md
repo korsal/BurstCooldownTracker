@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.2.0] - 2026-07-12
+
+### Added
+- **Buff Spell ID** and **Stacks Buff ID** now accept **several IDs separated by
+  commas**, so a source that changes spell ID by context is still matched — e.g.
+  Tigereye Brew stacks are `1247279` in the world but `125195` on arena; enter
+  both (`1247279, 125195`).
+- Per-source **Show buff icon on bar** toggle — draw the buff's icon on the bar
+  instead of the item / gear icon.
+
+### Changed
+- Config panel tidy-up: right-aligned **Track / Show buff icon / Group with
+  Badge** column, a compact **Del** button under the icon for custom spells, and
+  gray borders around the menu icons.
+- Existing settings migrate automatically (single IDs become lists) — profiles
+  are preserved.
+
+### Fixed
+- Steadily rising memory use while the bar was running (per-tick timer string
+  churn).
+- Lower CPU: player buffs are re-scanned on aura changes instead of on every
+  frame tick.
+
 ## [1.1.0] - 2026-07-06
 
 ### Added

@@ -27,7 +27,7 @@ BurstCooldownTracker/
 └── docs/project-overview.md   # this document
 ```
 
-Version: **1.1.0**. Target client: **MoP Classic 5.5.4** (interface `50504`),
+Version: **1.2.0**. Target client: **MoP Classic 5.5.4** (interface `50504`),
 modern engine. SavedVariables: `BurstCooldownTrackerDB`. Slash: `/bct` (+ `config`,
 `size`, `lock`/`unlock`, `reset`, `scan`).
 
@@ -53,8 +53,9 @@ Extras drawn on the icon:
 Configuration lives in a **Settings-canvas panel** (`/bct config`): bar icon
 size, bar anchor/grow direction, an **Add spell** row, and one **card per tracked
 source** with a *Track* toggle, editable *Buff Spell ID*, *Hidden CD* (procs
-only), a live *buff icon*, and — where relevant — a *Group with Badge* toggle or
-a *Remove* button.
+only), a live *buff icon*, a *Show buff icon on bar* toggle, and — where relevant
+— a *Group with Badge* toggle or a compact *Del* button. Menu icons carry a thin
+gray border.
 
 ---
 
@@ -146,10 +147,15 @@ together) live on **one bar slot** and are shown one at a time.
   trackable, groups members (a secondary member opts out via its `grouped`
   flag), sorts members within a slot by `prio`, then orders slots **proc-first,
   then API-cooldown**, and hands `SetData` one icon per slot.
-- **`TrackingUpdate`** (throttled ~0.1 s `OnUpdate`) scans the player's buffs
-  once (`ScanTrackedBuffs` → expiration + stack count per spellID), updates every
-  member's live state, picks which member the slot shows, copies its
-  state/timer/texture/stacks into `BCT.data`, and calls `Render`.
+- **`TrackingUpdate`** (throttled ~0.1 s `OnUpdate`) re-scans the player's buffs
+  **only when an aura changed** (`ScanTrackedBuffs`, gated by a `buffsDirty` flag
+  raised by a unit-filtered `UNIT_AURA`), recomputes each member's live state from
+  the cached expirations, picks which member the slot shows, copies its
+  state/timer/texture/stacks into `BCT.data`, and calls `Render`. Timer strings
+  are rebuilt only when the displayed value changes, to avoid per-tick garbage.
+- **Multi-ID matching:** a member's `buffSpellID` / `stackBuffID` are **lists**;
+  `UpdateMember` matches the first id present, so a source that changes spell ID
+  by context (e.g. an arena/PvP variant) is still tracked.
 
 **Slot display rule** (matches how a burst rotation reads):
 show the highest-priority member that **isn't on cooldown**; if all are on
@@ -196,6 +202,8 @@ Single event frame, `PLAYER_LOGIN`-driven:
   (`C_Timer.After(2, …)`) because equipped-item info (`GetItemInfo`/`GetItemSpell`
   /tooltips) may not be cached at login.
 - **`PLAYER_EQUIPMENT_CHANGED`** → `RebuildTracking` (trinket/enchant swaps).
+- **`UNIT_AURA`** (unit-filtered to the player) → raises `buffsDirty` so the next
+  tick re-scans buffs; between aura changes no scan runs.
 - The config panel's **`OnHide`** also calls `RebuildTracking`, so edits made in
   the panel apply to the bar when it closes; **`OnShow`** repopulates it.
 
@@ -219,16 +227,20 @@ BurstCooldownTrackerDB = {
       anchor = "LEFT",            -- LEFT=grow right, CENTER=both, RIGHT=left
       x = 0, y = 150,             -- anchor-point offset from screen center
 
+      schema = 2,                 -- settings-layout version (drives migration)
+
       -- per-item settings, keyed by DetectItems key
+      -- buffSpellID / stackBuffID are LISTS of spellIDs (match any present)
       items = {
-        ["item:91099"]  = { enabled=true, buffSpellID=126690, cooldown=0 },   -- Badge
-        ["ench:125489"] = { enabled=true, buffSpellID=125489, cooldown=55 },  -- Swordguard
-        ["ench:..."]    = { enabled=true, buffSpellID=96228,  grouped=true }, -- Synapse (grouped)
+        ["item:91099"]  = { enabled=true, buffSpellID={126690}, stackBuffID={}, cooldown=0 },   -- Badge
+        ["ench:125489"] = { enabled=true, buffSpellID={125489}, stackBuffID={}, cooldown=55 },  -- Swordguard
+        ["ench:..."]    = { enabled=true, buffSpellID={96228},  stackBuffID={}, grouped=true }, -- Synapse
       },
 
       -- custom user-added spells
       spells = {
-        [116740] = { enabled=true, buffSpellID=125195, stackBuffID=125195 },  -- e.g. Tigereye Brew
+        -- Tigereye Brew: world + arena stack-aura ids, buff icon shown on the bar
+        [116740] = { enabled=true, buffSpellID={116740}, stackBuffID={1247279, 125195}, useBuffIcon=true },
       },
     },
   },
@@ -236,13 +248,15 @@ BurstCooldownTrackerDB = {
 ```
 
 `InitDB` selects `chars["Name-Realm"]` (creating it), copies `DEFAULTS` for
-missing keys, and points both `BCT.db` and `BCT.pos` at it. Per-source settings
-are created lazily by `GetItemSettings`.
+missing keys, **migrates** older single-ID buff/stack fields to lists
+(`schema < 2`, idempotent), and points both `BCT.db` and `BCT.pos` at it.
+Per-source settings are created lazily by `GetItemSettings`.
 
-Per-source fields: `enabled` (Track), `buffSpellID` (aura shown while active),
-`cooldown` (proc hidden ICD; ignored for API-cooldown sources), `grouped`
-(secondary group member opt-in), `stackBuffID` (spells: aura whose stack count to
-show while idle).
+Per-source fields: `enabled` (Track), `buffSpellID` (**list** of auras shown
+while active — first present matches), `cooldown` (proc hidden ICD; ignored for
+API-cooldown sources), `grouped` (secondary group member opt-in), `stackBuffID`
+(**list**; spells: aura whose stack count to show while idle), `useBuffIcon`
+(draw the buff's icon on the bar instead of the item/gear icon).
 
 ### Known-items database (top of file)
 
@@ -272,13 +286,15 @@ An added spell's buff defaults to the ability itself (`buffSpellID = spellID`),
 so no buff id is typed.
 
 Each **card** (`RefreshConfig` shows/hides parts by source type): item icon +
-name, *Track* checkbox, and a field row. *Buff Spell ID* shows only when the buff
-differs from the source (hidden when `buffSpellID == spellID` — i.e. spells whose
-buff is themselves). Then either *Hidden CD* (procs) or nothing (API-cooldown),
-sharing its slot with the *Stacks Buff ID* field (custom spells only; mutually
-exclusive proc-vs-spell). A large centered *buff icon* (live-updates from the buff
-id), and — only where relevant — a *Group with Badge* toggle (secondary group
-member) or a *Remove* button (custom spells).
+name (both menu icons carry a thin gray border), *Track* checkbox, and a field
+row. *Buff Spell ID* and *Stacks Buff ID* accept **comma-separated ID lists**
+(`ParseIDList` / `FormatIDList`). *Buff Spell ID* is hidden only when it is the
+single id equal to the ability itself (spells whose buff is themselves); it
+reappears once alternate ids are added. Then either *Hidden CD* (procs) or nothing
+(API-cooldown), sharing its slot with *Stacks Buff ID* (custom spells only). A
+large centered *buff icon* (live-updates from the first buff id), a right-aligned
+**Track / Show buff icon on bar / Group with Badge** toggle column, and — for
+custom spells — a compact **Del** button under the icon.
 
 ---
 

@@ -33,9 +33,12 @@ Open the options with **`/bct config`** (or ESC → Options → AddOns → Burst
 
 *   toggle tracking per source,
 *   fix a **Buff Spell ID** or **Hidden CD** if auto-detection was wrong,
+*   show the **buff's icon on the bar** instead of the item / gear icon (per source),
 *   add **custom spells** — type a Spell ID, or **pick an ability from your spellbook** (a scrollable list of your cooldown abilities),
 *   set the **bar icon size** and **anchor / grow direction**,
 *   group items that share a slot (e.g. on-use trinket + Synapse Springs).
+
+The **Buff Spell ID** and **Stacks Buff ID** fields accept **several IDs separated by commas**. Use this when the same ability appears under a different spell ID by context — e.g. _Tigereye Brew_ stacks are `1247279` in the world but `125195` on arena, so enter `1247279, 125195`.
 
 Settings are saved **per character**.
 

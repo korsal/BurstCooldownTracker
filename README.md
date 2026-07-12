@@ -39,6 +39,7 @@ Open the options with **`/bct config`** (or ESC → Options → AddOns → Burst
 *   group items that share a slot (e.g. on-use trinket + Synapse Springs).
 
 The **Buff Spell ID** and **Stacks Buff ID** fields accept **several IDs separated by commas**. Use this when the same ability appears under a different spell ID by context — e.g. _Tigereye Brew_ stacks are `1247279` in the world but `125195` on arena, so enter `1247279, 125195`.
+![several IDs separated](https://media.forgecdn.net/attachments/1788/107/screenshot-2026-07-12-094807-png.png)
 
 Settings are saved **per character**.
 

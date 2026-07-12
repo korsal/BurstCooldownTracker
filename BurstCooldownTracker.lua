@@ -26,6 +26,10 @@ local BCT = {}
 _G.BurstCooldownTracker = BCT
 BCT.data = {}     -- current entries being displayed (see SetData)
 
+-- solid white rounded-square texture (shipped): used tinted-gray as an icon
+-- backing and as a rounded mask for the config-menu icons
+local ROUND_TEX = "Interface\\AddOns\\" .. ADDON_NAME .. "\\media\\rounded-icon.tga"
+
 -- ===========================================================================
 -- KNOWN ITEMS DATABASE
 -- ---------------------------------------------------------------------------
@@ -699,6 +703,18 @@ local function CreateCard(index)
     card.icon:SetSize(40, 40)
     card.icon:SetPoint("TOPLEFT", 10, -8)
     card.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    -- solid gray rounded backing (4px larger) + a matching rounded mask on the
+    -- icon, so the icon's own corners are rounded off and the gray reads as a
+    -- clean rounded border with no gap and no dark square corners
+    card.iconBorder = card:CreateTexture(nil, "BACKGROUND")
+    card.iconBorder:SetTexture(ROUND_TEX)
+    card.iconBorder:SetPoint("TOPLEFT", card.icon, "TOPLEFT", -1, 1)
+    card.iconBorder:SetPoint("BOTTOMRIGHT", card.icon, "BOTTOMRIGHT", 1, -1)
+    card.iconBorder:SetVertexColor(0.4, 0.4, 0.4, 1)
+    card.iconMask = card:CreateMaskTexture()
+    card.iconMask:SetTexture(ROUND_TEX, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+    card.iconMask:SetAllPoints(card.icon)
+    card.icon:AddMaskTexture(card.iconMask)
 
     card.name = card:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     card.name:SetPoint("TOPLEFT", card.icon, "TOPRIGHT", 10, -2)
@@ -736,6 +752,16 @@ local function CreateCard(index)
     card.buffIcon:SetSize(44, 44)
     card.buffIcon:SetPoint("LEFT", card, "LEFT", 320, -16)   -- lower, aligned with the fields (clears the title)
     card.buffIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    -- solid gray rounded backing (4px larger) + rounded mask on the buff preview
+    card.buffIconBorder = card:CreateTexture(nil, "BACKGROUND")
+    card.buffIconBorder:SetTexture(ROUND_TEX)
+    card.buffIconBorder:SetPoint("TOPLEFT", card.buffIcon, "TOPLEFT", -1, 1)
+    card.buffIconBorder:SetPoint("BOTTOMRIGHT", card.buffIcon, "BOTTOMRIGHT", 1, -1)
+    card.buffIconBorder:SetVertexColor(0.4, 0.4, 0.4, 1)
+    card.buffIconMask = card:CreateMaskTexture()
+    card.buffIconMask:SetTexture(ROUND_TEX, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+    card.buffIconMask:SetAllPoints(card.buffIcon)
+    card.buffIcon:AddMaskTexture(card.buffIconMask)
 
     -- show the buff's icon on the bar instead of the item/gear icon (sits under
     -- the buff-icon preview: "use THIS icon on the bar")

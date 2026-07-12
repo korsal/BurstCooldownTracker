@@ -9,6 +9,7 @@
 
 # Binary assets must not be line-ending normalized.
 *.png  binary
+*.tga  binary
 
 # Files excluded from the release archive (git archive).
 docs/          export-ignore

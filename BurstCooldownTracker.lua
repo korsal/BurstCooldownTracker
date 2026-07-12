@@ -90,6 +90,34 @@ local DEFAULTS = {
     x = 0, y = 150,
 }
 
+-- Bump when the saved-settings layout changes; drives migration in InitDB.
+local DB_VERSION = 2
+
+-- ID-list helpers: the Buff Spell ID / Stacks Buff ID fields accept several
+-- spellIDs separated by commas, because the same ability can appear under a
+-- different spellID depending on context (notably PvP/arena variants). We match
+-- ANY listed id. Parsing is tolerant of spaces around commas and drops blanks,
+-- zeros and duplicates.
+local function ParseIDList(str)
+    local out = {}
+    if not str then return out end
+    for tok in tostring(str):gmatch("[^,]+") do
+        local n = tonumber((tok:gsub("%s", "")))
+        if n and n > 0 then
+            n = math.floor(n)
+            local dup = false
+            for _, e in ipairs(out) do if e == n then dup = true; break end end
+            if not dup then out[#out + 1] = n end
+        end
+    end
+    return out
+end
+
+local function FormatIDList(list)
+    if type(list) ~= "table" then return "" end
+    return table.concat(list, ", ")
+end
+
 local function InitDB()
     BurstCooldownTrackerDB = BurstCooldownTrackerDB or {}
     local root = BurstCooldownTrackerDB
@@ -103,8 +131,28 @@ local function InitDB()
     -- per-item settings, keyed by item/enchant:
     --   db.items[key] = { enabled, buffSpellID, cooldown, grouped }
     db.items = db.items or {}
-    -- custom user-added spells: db.spells[spellID] = { enabled, buffSpellID }
+    -- custom user-added spells: db.spells[spellID] = { enabled, buffSpellID, stackBuffID }
     db.spells = db.spells or {}
+
+    -- migrate single-ID buff/stack fields (number) to ID lists (table) — v2, so
+    -- existing profiles keep working after the multi-ID update. Idempotent: a
+    -- value that is already a table is left untouched.
+    if (db.schema or 1) < DB_VERSION then
+        local function toList(v)
+            if type(v) == "table" then return v end
+            if type(v) == "number" and v > 0 then return { v } end
+            return {}
+        end
+        for _, s in pairs(db.items) do
+            s.buffSpellID = toList(s.buffSpellID)
+            s.stackBuffID = toList(s.stackBuffID)
+        end
+        for _, s in pairs(db.spells) do
+            s.buffSpellID = toList(s.buffSpellID)
+            s.stackBuffID = toList(s.stackBuffID)
+        end
+        db.schema = DB_VERSION
+    end
 
     BCT.db = db
     BCT.pos = db   -- position fields (anchor/x/y) live on the per-character db
@@ -567,7 +615,7 @@ local function DetectItems()
             key = "spell:" .. spellID, source = "spell", spellID = spellID,
             name = SpellName(spellID) or ("Spell " .. spellID),
             icon = SpellIcon(spellID),
-            guessBuff = s.buffSpellID,
+            guessBuff = type(s.buffSpellID) == "table" and s.buffSpellID[1] or s.buffSpellID,
             spellCd = spellID,
         }
     end
@@ -579,16 +627,24 @@ end
 local function GetItemSettings(entry)
     if entry.source == "spell" then
         local s = BCT.db.spells[entry.spellID]
-        if not s then s = { enabled = true, buffSpellID = entry.guessBuff }; BCT.db.spells[entry.spellID] = s end
+        if not s then
+            s = { enabled = true, buffSpellID = entry.guessBuff and { entry.guessBuff } or {}, stackBuffID = {} }
+            BCT.db.spells[entry.spellID] = s
+        end
+        s.buffSpellID = s.buffSpellID or {}
+        s.stackBuffID = s.stackBuffID or {}
         return s
     end
     local s = BCT.db.items[entry.key]
     if not s then
-        s = { enabled = true, buffSpellID = entry.guessBuff, cooldown = entry.defaultCooldown or 0 }
+        s = { enabled = true, buffSpellID = entry.guessBuff and { entry.guessBuff } or {},
+              stackBuffID = {}, cooldown = entry.defaultCooldown or 0 }
         BCT.db.items[entry.key] = s
     else
+        s.buffSpellID = s.buffSpellID or {}
+        s.stackBuffID = s.stackBuffID or {}
         -- backfill newly-known defaults without clobbering user edits
-        if s.buffSpellID == nil and entry.guessBuff then s.buffSpellID = entry.guessBuff end
+        if #s.buffSpellID == 0 and entry.guessBuff then s.buffSpellID = { entry.guessBuff } end
         if (s.cooldown == nil or s.cooldown == 0) and entry.defaultCooldown then s.cooldown = entry.defaultCooldown end
     end
     return s
@@ -602,12 +658,13 @@ local configAnchorRadios = nil
 local configScroll, configContent = nil, nil
 
 local function UpdateBuffIcon(card)
-    local id = card.settings and card.settings.buffSpellID
+    local list = card.settings and card.settings.buffSpellID
+    local id = type(list) == "table" and list[1] or nil   -- icon from the first listed id
     local tex = id and GetSpellTexture and GetSpellTexture(id)
     card.buffIcon:SetTexture(tex or "Interface\\Icons\\INV_Misc_QuestionMark")
 end
 
-local function CreateLabeledEdit(card, labelText, x, width)
+local function CreateLabeledEdit(card, labelText, x, width, allowList)
     local label = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
     label:SetPoint("TOPLEFT", x, -44)
     label:SetText(labelText)
@@ -615,8 +672,12 @@ local function CreateLabeledEdit(card, labelText, x, width)
     eb:SetSize(width, 20)
     eb:SetPoint("TOPLEFT", label, "BOTTOMLEFT", 4, -2)
     eb:SetAutoFocus(false)
-    eb:SetNumeric(true)
-    eb:SetMaxLetters(9)
+    if allowList then
+        eb:SetMaxLetters(64)          -- comma-separated list of spellIDs (no SetNumeric: commas/spaces allowed)
+    else
+        eb:SetNumeric(true)
+        eb:SetMaxLetters(9)
+    end
     eb:SetScript("OnEscapePressed", eb.ClearFocus)
     eb:SetScript("OnEnterPressed", eb.ClearFocus)
     eb.label = label
@@ -657,10 +718,10 @@ local function CreateCard(index)
     end)
 
     -- editable fields
-    card.buffID = CreateLabeledEdit(card, "Buff Spell ID", 60, 90)
+    card.buffID = CreateLabeledEdit(card, "Buff Spell ID", 60, 108, true)
     card.buffID:SetScript("OnTextChanged", function(box)
         if not card.settings then return end
-        card.settings.buffSpellID = tonumber(box:GetText())
+        card.settings.buffSpellID = ParseIDList(box:GetText())
         UpdateBuffIcon(card)
     end)
 
@@ -676,12 +737,24 @@ local function CreateCard(index)
     card.buffIcon:SetPoint("LEFT", card, "LEFT", 320, -16)   -- lower, aligned with the fields (clears the title)
     card.buffIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 
+    -- show the buff's icon on the bar instead of the item/gear icon (sits under
+    -- the buff-icon preview: "use THIS icon on the bar")
+    card.useBuffIcon = CreateFrame("CheckButton", nil, card, "UICheckButtonTemplate")
+    card.useBuffIcon:SetSize(22, 22)
+    card.useBuffIcon:SetPoint("TOPRIGHT", -8, -34)   -- right edge, under the Track toggle
+    card.useBuffIconLabel = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    card.useBuffIconLabel:SetPoint("RIGHT", card.useBuffIcon, "LEFT", -2, 0)   -- label to the left
+    card.useBuffIconLabel:SetText("Show buff icon on bar")
+    card.useBuffIcon:SetScript("OnClick", function(btn)
+        if card.settings then card.settings.useBuffIcon = btn:GetChecked() and true or false end
+    end)
+
     -- "group with the primary" toggle (only shown for a secondary group member)
     card.group = CreateFrame("CheckButton", nil, card, "UICheckButtonTemplate")
     card.group:SetSize(24, 24)
-    card.group:SetPoint("TOPLEFT", 400, -42)
+    card.group:SetPoint("TOPRIGHT", -8, -60)   -- right edge, under the "Show buff icon" toggle
     card.groupLabel = card:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-    card.groupLabel:SetPoint("LEFT", card.group, "RIGHT", 2, 0)
+    card.groupLabel:SetPoint("RIGHT", card.group, "LEFT", -2, 0)   -- label to the left
     card.groupLabel:SetText("Group with Badge")
     card.group:SetScript("OnClick", function(btn)
         if card.settings then card.settings.grouped = btn:GetChecked() and true or false end
@@ -692,20 +765,20 @@ local function CreateCard(index)
     card.stackLabel:SetPoint("TOPLEFT", 180, -44)
     card.stackLabel:SetText("Stacks Buff ID")
     card.stack = CreateFrame("EditBox", nil, card, "InputBoxTemplate")
-    card.stack:SetSize(80, 20)
+    card.stack:SetSize(110, 20)
     card.stack:SetPoint("TOPLEFT", card.stackLabel, "BOTTOMLEFT", 4, -2)
-    card.stack:SetAutoFocus(false); card.stack:SetNumeric(true); card.stack:SetMaxLetters(9)
+    card.stack:SetAutoFocus(false); card.stack:SetMaxLetters(64)   -- comma-separated list
     card.stack:SetScript("OnEscapePressed", card.stack.ClearFocus)
     card.stack:SetScript("OnEnterPressed", card.stack.ClearFocus)
     card.stack:SetScript("OnTextChanged", function(box)
-        if card.settings then card.settings.stackBuffID = tonumber(box:GetText()) end
+        if card.settings then card.settings.stackBuffID = ParseIDList(box:GetText()) end
     end)
 
     -- remove button (only for custom user-added spells)
     card.remove = CreateFrame("Button", nil, card, "UIPanelButtonTemplate")
-    card.remove:SetSize(70, 20)
-    card.remove:SetPoint("BOTTOMRIGHT", -8, 8)
-    card.remove:SetText("Remove")
+    card.remove:SetSize(40, 18)
+    card.remove:SetPoint("BOTTOMLEFT", 12, 8)   -- under the item/spell icon
+    card.remove:SetText("Del")
     card.remove:SetScript("OnClick", function()
         local e = card.entry
         if e and e.source == "spell" then
@@ -737,15 +810,17 @@ function BCT:RefreshConfig()
         card.entry, card.settings = entry, s
 
         card.icon:SetTexture(entry.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
-        card.name:SetText(entry.name or SpellName(s.buffSpellID) or entry.label or "?")
+        card.name:SetText(entry.name or SpellName(s.buffSpellID[1]) or entry.label or "?")
         card.track:SetChecked(s.enabled ~= false)
 
-        -- hide the Buff Spell ID field when the buff IS the ability itself (buff == spell)
-        if entry.spellID and s.buffSpellID == entry.spellID then
+        -- hide the Buff Spell ID field when the buff is just the ability itself
+        -- (a single id equal to the spell); show it (editable) once the user adds
+        -- alternate ids, e.g. an arena variant of the active buff
+        if entry.spellID and #s.buffSpellID == 1 and s.buffSpellID[1] == entry.spellID then
             card.buffID:Hide(); card.buffID.label:Hide()
         else
             card.buffID.label:Show(); card.buffID:Show()
-            card.buffID:SetText(s.buffSpellID and tostring(s.buffSpellID) or "")
+            card.buffID:SetText(FormatIDList(s.buffSpellID))
         end
 
         if entry.apiCdSlot or entry.spellCd then
@@ -760,7 +835,7 @@ function BCT:RefreshConfig()
         -- stack-count field only for custom spells (items don't have stacks)
         if entry.source == "spell" then
             card.stackLabel:Show(); card.stack:Show()
-            card.stack:SetText(s.stackBuffID and tostring(s.stackBuffID) or "")
+            card.stack:SetText(FormatIDList(s.stackBuffID))
         else
             card.stackLabel:Hide(); card.stack:Hide()
         end
@@ -771,6 +846,14 @@ function BCT:RefreshConfig()
             card.group:SetChecked(s.grouped ~= false)
         else
             card.group:Hide(); card.groupLabel:Hide()
+        end
+
+        -- "use buff icon on the bar" toggle — only meaningful when a buff id exists
+        if #s.buffSpellID > 0 then
+            card.useBuffIcon:Show(); card.useBuffIconLabel:Show()
+            card.useBuffIcon:SetChecked(s.useBuffIcon and true or false)
+        else
+            card.useBuffIcon:Hide(); card.useBuffIconLabel:Hide()
         end
 
         -- remove button for custom spells only
@@ -886,7 +969,8 @@ local function BuildConfigPanel()
     local function addSpellByID(sid)
         if not sid then return end
         local s = BCT.db.spells[sid] or { enabled = true }
-        s.buffSpellID = sid            -- the ability's buff is itself
+        s.buffSpellID = { sid }        -- the ability's buff is itself (list of one)
+        s.stackBuffID = s.stackBuffID or {}
         BCT.db.spells[sid] = s
         BCT:RefreshConfig()
     end
@@ -1057,12 +1141,20 @@ function BCT:RebuildTracking()
 
     for _, entry in ipairs(DetectItems()) do
         local s = GetItemSettings(entry)
-        local trackable = s.buffSpellID or entry.spellCd   -- custom spells track by their own cooldown even without a buff
+        -- custom spells track by their own cooldown even without a buff
+        local trackable = (s.buffSpellID and #s.buffSpellID > 0) or entry.spellCd
         if s.enabled ~= false and trackable then
+            -- optionally show the buff's icon on the bar instead of the item/gear
+            -- icon (first buff id); fall back to the item icon if it won't resolve
+            local barIcon = entry.icon
+            if s.useBuffIcon and #s.buffSpellID > 0 then
+                local btex = SpellIcon(s.buffSpellID[1])
+                if btex then barIcon = btex end
+            end
             local m = {
-                icon        = entry.icon,
-                buffSpellID = s.buffSpellID,
-                stackBuffID = s.stackBuffID,     -- aura whose stack count to show when idle
+                icon        = barIcon,
+                buffIDs     = s.buffSpellID,     -- list of buff spellIDs (match any)
+                stackIDs    = s.stackBuffID,     -- list of stack-aura spellIDs (match any)
                 apiCdSlot   = entry.apiCdSlot,   -- read real cooldown from this slot, or nil
                 spellCd     = entry.spellCd,     -- read real cooldown from GetSpellCooldown, or nil
                 icd         = s.cooldown or 0,   -- manual hidden ICD (proc items only)
@@ -1139,15 +1231,22 @@ end
 
 -- Update one member's live state (active / cooldown / ready) in place.
 local function UpdateMember(m, now)
-    local exp = trackBuffs[m.buffSpellID]
+    -- match ANY of the member's buff ids: the same ability can surface under a
+    -- different spellID by context (e.g. arena/PvP variant) — take the first present
+    local exp
+    for _, id in ipairs(m.buffIDs) do
+        local e = trackBuffs[id]
+        if e ~= nil then exp = e; break end
+    end
     local buffRemain = exp and (exp - now) or 0
     local buffUp = buffRemain > 0.05
 
-    -- stack count of an optional secondary aura (e.g. Tigereye Brew charges)
+    -- stack count of an optional secondary aura (e.g. Tigereye Brew charges) —
+    -- likewise match any listed stack-aura id
     m.stacks = nil
-    if m.stackBuffID then
-        local c = trackStacks[m.stackBuffID]
-        if c and c > 0 then m.stacks = c end
+    for _, id in ipairs(m.stackIDs) do
+        local c = trackStacks[id]
+        if c and c > 0 then m.stacks = c; break end
     end
 
     -- proc items only: start the manual ICD on the buff's rising edge

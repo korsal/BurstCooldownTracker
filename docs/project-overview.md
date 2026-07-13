@@ -27,7 +27,7 @@ BurstCooldownTracker/
 └── docs/project-overview.md   # this document
 ```
 
-Version: **1.2.0**. Target client: **MoP Classic 5.5.4** (interface `50504`),
+Version: **1.2.1**. Target client: **MoP Classic 5.5.4** (interface `50504`),
 modern engine. SavedVariables: `BurstCooldownTrackerDB`. Slash: `/bct` (+ `config`,
 `size`, `lock`/`unlock`, `reset`, `scan`).
 
@@ -127,8 +127,11 @@ Returns a fresh descriptor list each call (equipment can change). Sources:
   has the matching **profession** (by `skillLine` ID — language-independent) and
   the slot is enchanted (`GetSlotEnchantID`, parsed from the item link). The
   glove entry additionally **requires an on-use effect** (a plain enchant / no
-  tinker is skipped). Name & buff resolved via `MatchKnownEnchant` (tooltip
-  scan), else a default buff, else the buff's own spell name at display time.
+  tinker is skipped) — detected via `GetItemSpell`, a known tinker name, **or the
+  localized "Use:" tooltip line** (`SlotHasUseEffect`, language-independent, so a
+  tinker-only glove is still found on any client). Name & buff resolved via
+  `MatchKnownEnchant` (tooltip scan), else a default buff, else the buff's own
+  spell name at display time.
 - **Custom spells**: everything in `db.spells`, with `spellCd = spellID` so the
   cooldown reads from `GetSpellCooldown`.
 

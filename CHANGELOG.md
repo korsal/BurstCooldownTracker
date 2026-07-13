@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1] - 2026-07-13
+
+### Fixed
+- Gloves with **only an engineering tinker** (no other enchant) were not shown in
+  the list. On-use enchants are now detected by the tooltip's "Use:" line, which
+  also works on localized clients.
+
 ## [1.2.0] - 2026-07-12
 
 ### Added

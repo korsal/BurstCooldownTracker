@@ -519,6 +519,24 @@ local function MatchKnownEnchant(slot)
     return nil
 end
 
+-- True if the equipped item has an on-use effect (its own OR from an enchant such
+-- as an engineering tinker). Detected by the localized "Use:" tooltip prefix
+-- (ITEM_SPELL_TRIGGER_ONUSE), so it works regardless of client language and even
+-- when GetItemSpell doesn't report an enchant-granted use.
+local function SlotHasUseEffect(slot)
+    local useStr = ITEM_SPELL_TRIGGER_ONUSE   -- localized "Use:"
+    if not useStr or useStr == "" then return false end
+    local tip = GetScanTip()
+    tip:ClearLines()
+    if not tip:SetInventoryItem("player", slot) then return false end
+    for i = 2, tip:NumLines() do
+        local fs = _G["BCTScanTooltipTextLeft" .. i]
+        local text = fs and fs:GetText()
+        if text and text:find(useStr, 1, true) then return true end
+    end
+    return false
+end
+
 local function SpellName(id)
     if not id then return nil end
     if GetSpellInfo then return (GetSpellInfo(id)) end
@@ -584,11 +602,14 @@ local function DetectItems()
         local useBuff
         if requireUse then
             -- an engineering tinker is ON-USE; a plain glove enchant (or an empty
-            -- socket / no enhancement) is not a burst source, so require a use effect
+            -- socket / no enhancement) is not a burst source, so require a use effect.
+            -- Accept if ANY of: the item reports an on-use (GetItemSpell), a known
+            -- tinker name matched, or the tooltip has a localized "Use:" line (the
+            -- reliable, language-independent signal for an enchant-granted use).
             local link = GetInventoryItemLink("player", slot)
             local useName, useID
             if link and GetItemSpell then useName, useID = GetItemSpell(link) end
-            if not useName and not knownName then return end
+            if not useName and not knownName and not SlotHasUseEffect(slot) then return end
             useBuff = useID
         end
 
